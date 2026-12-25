@@ -244,7 +244,7 @@ index 8aad94ac3794b47085768d4b15ca057cb24a1da6..283d67aaca2b6d3fd4d20732807a5f2a
              dec.decode(&device, small(3, last + 1).as_bytes()).unwrap(),
              Err(DecodeError::BadResourceId)
 diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
-index b11a30e54112f7a1732f128965821474fe749985..825c4f982e8921fd70d80f05b4b9cefbeef67284 100644
+index c41811ffefbb59ac8c189165c41118ef4bb21c38..2cc8fd012c9c89d6acdb5f798fdee9c97abcae6b 100644
 --- a/crates/reims-vgpu/src/graphics/tests.rs
 +++ b/crates/reims-vgpu/src/graphics/tests.rs
 @@ -389,7 +389,7 @@ fn the_device_reserves_the_guest_s_texture_ids_first() {
