@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 22:32:20 +0000
+Subject: [PATCH] graphics: give the guest three times as many texture resource
+ ids
+
+The guest's one pool of texture resource ids ended below 16381, where Metal
+on a Mac ends the process. iDroid's host is metal2vulkan alone, whose texture
+arrays hold 65,536, so the limit was no device's of its. A game that kept
+thousands of textures alive took every chunk: the texture creates after that
+answered nil, and it ended on a near-null read seconds later.
+
+End the pool below 49152: 3068 small chunks, ids 1 to 49088. The ids above
+stay the host's own textures'. The wire's messages are as they were; the
+bundle, gpu-host and the library take the constants from one header and are
+built together.
+
+textures_and_their_indices_on_vulkan now places textures at 16381, 16384 and
+49088 too. Not run on a device.
+
+Upstream-Status: Inappropriate [a Metal host ends at 16381; iDroid's is Vulkan alone]
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ .../include/reims_graphics_wire.h             | 12 ++++++----
+ crates/reims-vgpu-graphics/src/wire.rs        | 12 ++++++----
+ crates/reims-vgpu-graphics/tests/header.rs    |  6 ++---
+ .../src/rt_platform/device.rs                 |  2 +-
+ .../src/rt_platform/texture.rs                | 10 +++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  | 24 +++++++++----------
+ crates/reims-vgpu/src/graphics/tests.rs       |  2 +-
+ docs/graphics-kext/design.md                  | 14 ++++++-----
+ guest/bundle/tools/tex_probe.m                |  6 ++---
+ 9 files changed, 51 insertions(+), 37 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index 25fcbd171d94cf08233f9daf244860a31f3262e8..7370df9dc29355e60767f5c200b57fccd4e85617 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -2243,9 +2243,11 @@
+ #define RGFX_CONTEXT_VA_SPAN 2199023255552
+ 
+ // The first texture resource id the host refuses: every process's textures share the host
+-// device's one space of ids, and Metal ends the process for a texture placed at 16381 or more
+-// (measured on an M4 and an M3 Max; metal2vulkan refuses it, as it imitates that).
+-#define RGFX_RESOURCE_ID_LIMIT 16381
++// device's one space of ids. metal2vulkan's texture arrays hold 65,536, and the guest's pool is
++// the ids below three quarters of them; the rest stay the host's own textures'. (Metal on a Mac
++// ends the process for a texture placed at 16381 or more, measured on an M4 and an M3 Max:
++// iDroid's host is Vulkan alone.)
++#define RGFX_RESOURCE_ID_LIMIT 49152
+ 
+ // The texture resource ids in one chunk. The kext hands the processes their ids in chunks, from
+ // one pool for the guest ([`RGFX_RESOURCE_ID_CHUNKS`]): chunk `k` holds ids `1 + k * 64` to
+@@ -2254,7 +2256,7 @@
+ 
+ // How many chunks of texture resource ids the pool holds: every whole chunk below
+ // [`RGFX_RESOURCE_ID_LIMIT`].
+-#define RGFX_RESOURCE_ID_CHUNKS 255
++#define RGFX_RESOURCE_ID_CHUNKS 767
+ 
+ // The texture resource ids in one small chunk ([`RGFX_FEATURE_SMALL_ID_CHUNKS`]): small chunk
+ // `k` holds ids `1 + k * 16` to `16 + k * 16`, so chunk `k` of [`RGFX_RESOURCE_ID_CHUNK`] ids is
+@@ -2262,7 +2264,7 @@
+ #define RGFX_RESOURCE_ID_SMALL_CHUNK 16
+ 
+ // How many small chunks the pool holds: the same ids as its [`RGFX_RESOURCE_ID_CHUNKS`] chunks.
+-#define RGFX_RESOURCE_ID_SMALL_CHUNKS 1020
++#define RGFX_RESOURCE_ID_SMALL_CHUNKS 3068
+ 
+ // The control submission ring's id, which the guest writes to `DOORBELL`.
+ #define RGFX_CONTROL_RING_ID 0
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index 3cba5af3ec16853289acefe824d8162d382205eb..b00e0510f4e308c1dabf31aa57b74b942515916e 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -1050,22 +1050,24 @@ pub const RGFX_CONTEXT_VA_UNITS: u32 = 1024;
+ /// 2 TiB from a base 2 TiB aligned, as each of the 32 slots of a kext before it held.
+ pub const RGFX_CONTEXT_VA_SPAN: u64 = 0x200_0000_0000;
+ /// The first texture resource id the host refuses: every process's textures share the host
+-/// device's one space of ids, and Metal ends the process for a texture placed at 16381 or more
+-/// (measured on an M4 and an M3 Max; metal2vulkan refuses it, as it imitates that).
+-pub const RGFX_RESOURCE_ID_LIMIT: u64 = 16381;
++/// device's one space of ids. metal2vulkan's texture arrays hold 65,536, and the guest's pool is
++/// the ids below three quarters of them; the rest stay the host's own textures'. (Metal on a Mac
++/// ends the process for a texture placed at 16381 or more, measured on an M4 and an M3 Max:
++/// iDroid's host is Vulkan alone.)
++pub const RGFX_RESOURCE_ID_LIMIT: u64 = 49152;
+ /// The texture resource ids in one chunk. The kext hands the processes their ids in chunks, from
+ /// one pool for the guest ([`RGFX_RESOURCE_ID_CHUNKS`]): chunk `k` holds ids `1 + k * 64` to
+ /// `64 + k * 64`, so a chunk's free ids fit in one 64-bit mask in the bundle.
+ pub const RGFX_RESOURCE_ID_CHUNK: u64 = 64;
+ /// How many chunks of texture resource ids the pool holds: every whole chunk below
+ /// [`RGFX_RESOURCE_ID_LIMIT`].
+-pub const RGFX_RESOURCE_ID_CHUNKS: u32 = 255;
++pub const RGFX_RESOURCE_ID_CHUNKS: u32 = 767;
+ /// The texture resource ids in one small chunk ([`RGFX_FEATURE_SMALL_ID_CHUNKS`]): small chunk
+ /// `k` holds ids `1 + k * 16` to `16 + k * 16`, so chunk `k` of [`RGFX_RESOURCE_ID_CHUNK`] ids is
+ /// small chunks `4k` to `4k + 3`.
+ pub const RGFX_RESOURCE_ID_SMALL_CHUNK: u64 = 16;
+ /// How many small chunks the pool holds: the same ids as its [`RGFX_RESOURCE_ID_CHUNKS`] chunks.
+-pub const RGFX_RESOURCE_ID_SMALL_CHUNKS: u32 = 1020;
++pub const RGFX_RESOURCE_ID_SMALL_CHUNKS: u32 = 3068;
+ /// The control submission ring's id, which the guest writes to `DOORBELL`.
+ pub const RGFX_CONTROL_RING_ID: u32 = 0;
+ /// The control completion ring's MSI-X vector.
+diff --git a/crates/reims-vgpu-graphics/tests/header.rs b/crates/reims-vgpu-graphics/tests/header.rs
+index b77b3514ac8fe3850d422650a52a4bd2552904b7..d6c4fcae34c78c1c0c23b5ad8238ec6b5f6518b2 100644
+--- a/crates/reims-vgpu-graphics/tests/header.rs
++++ b/crates/reims-vgpu-graphics/tests/header.rs
+@@ -183,7 +183,7 @@ CHECK(RGFX_CMD_RESOURCE_ID_CHUNK == 0x2f1);
+ CHECK(sizeof(RgfxCommandBufferInRegion) == 32);
+ CHECK(offsetof(RgfxCommandBufferInRegion, byte_length) == 0x18);
+ CHECK(RGFX_CMD_COMMAND_BUFFER_IN_REGION == 0x301);
+-CHECK(RGFX_RESOURCE_ID_LIMIT == 16381);
++CHECK(RGFX_RESOURCE_ID_LIMIT == 49152);
+ CHECK(RGFX_RESOURCE_ID_CHUNK == 64);
+ CHECK(RGFX_FEATURE_SMALL_ID_CHUNKS == (1 << 23));
+ CHECK(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK == 0x2f8);
+@@ -193,8 +193,8 @@ CHECK(offsetof(RgfxPipelineAnswersQuery, first) == 16);
+ CHECK(offsetof(RgfxPipelineAnswersQuery, most) == 20);
+ CHECK(RGFX_FEATURE_PIPELINE_ANSWERS == 0x800000000000ULL);
+ CHECK(RGFX_RESOURCE_ID_SMALL_CHUNK == 16);
+-CHECK(RGFX_RESOURCE_ID_SMALL_CHUNKS == 1020);
+-CHECK(RGFX_RESOURCE_ID_CHUNKS == 255);
++CHECK(RGFX_RESOURCE_ID_SMALL_CHUNKS == 3068);
++CHECK(RGFX_RESOURCE_ID_CHUNKS == 767);
+ CHECK(sizeof(RgfxTextureFromIOSurface) == RGFX_SURFACE_FACTS_OFFSET);
+ CHECK(sizeof(RgfxSurfaceFacts) == 40);
+ CHECK(offsetof(RgfxSurfaceFacts, chroma_offset) == 0x10);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..1ae781778d9ffa458fd7bae18aba8203da62d55e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -6269,7 +6269,7 @@ mod tests {
+         assert!(device.new_command_queue_unshared().is_some());
+         assert!(matches!(device.new_event(OnFault::Return), Ok(Some(_))));
+         assert!(matches!(device.new_fence(), Ok(Some(_))));
+-        let guests: Vec<u64> = (1..=16320).collect();
++        let guests: Vec<u64> = (1..=49088).collect();
+         // What a reservation can count: rt's refusals, by kind, and its unbuilt pieces'. Another
+         // thread counts its own meanwhile (the gauges' look, `rt_platform::gauge_log`), as here.
+         let reservable: Vec<&str> = (RtRefusal::ALL.iter().map(|kind| kind.code()))
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index d1a4bc7a980f074f1451d762fb02e2baa52e66e9..9823267310fb6ed4c0c494ba39f95a3ca54e061e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -2617,7 +2617,7 @@ mod tests {
+             height: 4,
+             ..TextureDesc::default()
+         };
+-        let guests: Vec<u64> = (1..=16320).collect();
++        let guests: Vec<u64> = (1..=49088).collect();
+         assert_eq!(device.reserve_resource_indices(0, &guests), Ok(()));
+ 
+         let own: Vec<_> = (0..16).map(|_| make(&small).expect("a texture")).collect();
+@@ -2637,6 +2637,14 @@ mod tests {
+             ..small
+         };
+         assert_eq!(make(&placed).as_ref().map(index), Some(7));
++        // Past the ids Metal on a Mac takes, up to the guest's last.
++        for at in [16381, 16384, 49088] {
++            let placed = TextureDesc {
++                resource_index: Some((at, false)),
++                ..small
++            };
++            assert_eq!(make(&placed).as_ref().map(index), Some(at));
++        }
+         let target = TextureDesc {
+             usage: 0x4,
+             resource_index: Some((9, false)),
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 8aad94ac3794b47085768d4b15ca057cb24a1da6..283d67aaca2b6d3fd4d20732807a5f2acbdd540f 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -11782,8 +11782,8 @@ mod tests {
+                 .unwrap()
+         };
+ 
+-        // Context 1 holds chunk 0 (ids 1 to 64), and context 2 the last chunk (ids 16257 to
+-        // 16320). A chunk past the pool is no chunk.
++        // Context 1 holds chunk 0 (ids 1 to 64), and context 2 the last chunk (ids 49025 to
++        // 49088). A chunk past the pool is no chunk.
+         assert_eq!(dec.decode(&device, grant(1, 0).as_bytes()).unwrap(), Ok(()));
+         assert_eq!(
+             dec.decode(&device, grant(2, RGFX_RESOURCE_ID_CHUNKS - 1).as_bytes())
+@@ -11799,17 +11799,17 @@ mod tests {
+         // Each context's ids, at both ends of its chunk.
+         assert_eq!(made(&mut dec, obj(1, 1), 1), Ok(()));
+         assert_eq!(made(&mut dec, obj(1, 2), 64), Ok(()));
+-        assert_eq!(made(&mut dec, obj(2, 1), 16257), Ok(()));
+-        assert_eq!(made(&mut dec, obj(2, 2), 16320), Ok(()));
++        assert_eq!(made(&mut dec, obj(2, 1), 49025), Ok(()));
++        assert_eq!(made(&mut dec, obj(2, 2), 49088), Ok(()));
+ 
+         // 0; the next chunk's first id, which no context holds; another context's ids; the ids
+         // past the last chunk, below the limit; the limit; and far past it.
+         for (obj_id, id) in [
+             (obj(1, 3), 0),
+             (obj(1, 4), 65),
+-            (obj(1, 5), 16257),
++            (obj(1, 5), 49025),
+             (obj(2, 3), 1),
+-            (obj(2, 4), 16321),
++            (obj(2, 4), 49089),
+             (obj(2, 5), RGFX_RESOURCE_ID_LIMIT),
+             (obj(2, 6), 1 << 20),
+             (obj(1, 6), u64::MAX),
+@@ -11864,7 +11864,7 @@ mod tests {
+                 seqno: 0,
+             },
+             obj_id: obj(1, 12),
+-            resource_id: 16300,
++            resource_id: 49068,
+             buffer_obj_id: obj(1, 10),
+             offset: 0,
+             bytes_per_row: 64 * 4,
+@@ -11897,7 +11897,7 @@ mod tests {
+         );
+         assert_eq!(dec.decode(&device, grant(3, 0).as_bytes()).unwrap(), Ok(()));
+         assert_eq!(made(&mut dec, obj(3, 1), 5), Ok(()));
+-        assert_eq!(made(&mut dec, obj(2, 7), 16319), Ok(()));
++        assert_eq!(made(&mut dec, obj(2, 7), 49087), Ok(()));
+     }
+ 
+     /// A `RESOURCE_ID_SMALL_CHUNK` gives its context the 16 ids of its small chunk, from the
+@@ -11975,15 +11975,15 @@ mod tests {
+         assert_eq!(made(&mut dec, 2, 192), Ok(()));
+         assert_eq!(made(&mut dec, 1, 130), Err(DecodeError::BadResourceId));
+         assert_eq!(made(&mut dec, 2, 96), Err(DecodeError::BadResourceId));
+-        // Context 3 holds the last small chunk, ids 16305 to 16320; one past it is none.
++        // Context 3 holds the last small chunk, ids 49073 to 49088; one past it is none.
+         let last = RGFX_RESOURCE_ID_SMALL_CHUNKS - 1;
+         assert_eq!(
+             dec.decode(&device, small(3, last).as_bytes()).unwrap(),
+             Ok(())
+         );
+-        assert_eq!(made(&mut dec, 3, 16305), Ok(()));
+-        assert_eq!(made(&mut dec, 3, 16320), Ok(()));
+-        assert_eq!(made(&mut dec, 3, 16321), Err(DecodeError::BadResourceId));
++        assert_eq!(made(&mut dec, 3, 49073), Ok(()));
++        assert_eq!(made(&mut dec, 3, 49088), Ok(()));
++        assert_eq!(made(&mut dec, 3, 49089), Err(DecodeError::BadResourceId));
+         assert_eq!(
+             dec.decode(&device, small(3, last + 1).as_bytes()).unwrap(),
+             Err(DecodeError::BadResourceId)
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index b11a30e54112f7a1732f128965821474fe749985..825c4f982e8921fd70d80f05b4b9cefbeef67284 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -389,7 +389,7 @@ fn the_device_reserves_the_guest_s_texture_ids_first() {
+         .position(|c| c.sel == reserve)
+         .expect("a reservation");
+     let ids: Vec<u64> = (1..=u64::from(RGFX_RESOURCE_ID_CHUNKS) * RGFX_RESOURCE_ID_CHUNK).collect();
+-    assert_eq!(ids.len(), 16320);
++    assert_eq!(ids.len(), 49088);
+     assert_eq!(calls[first].args, vec![Arg::U64(0), Arg::U64s(ids)]);
+     assert!(
+         calls[..first]
+diff --git a/docs/graphics-kext/design.md b/docs/graphics-kext/design.md
+index 0b48d4272c821ddcb3bb667b0b25dc8318e98c4b..e3154af83d7de7e538224106817244df690652ef 100644
+--- a/docs/graphics-kext/design.md
++++ b/docs/graphics-kext/design.md
+@@ -3801,10 +3801,12 @@ resets, still shows. Tested by
+ (`graphics/tests.rs`).
+ 
+ **Texture resource ids.** Every process's textures share the host's one
+-device, whose texture ids end below 16381: Metal ends the process for a texture
+-placed at 16381 or more (measured on an M4 and an M3 Max), and metal2vulkan
+-imitates that. So ids are not split by slot. The kext keeps one pool for the
+-guest, the ids 1 to 16320, in 1020 small chunks of 16 (small chunk `k` holds
++device. metal2vulkan's texture arrays hold 65,536, and the guest's ids end below
++49152, so the last quarter stays the host's own textures'. (Metal on a Mac ends
++the process for a texture placed at 16381 or more, measured on an M4 and an M3
++Max, so a Metal host cannot take this pool; iDroid's host is Vulkan alone.) So
++ids are not split by slot. The kext keeps one pool for the guest, the
++ids 1 to 49088, in 3068 small chunks of 16 (small chunk `k` holds
+ `1 + 16k` to `16 + 16k`), and hands a process a chunk when it asks (user-client
+ selector 0x106), posting the grant on the control ring before it returns, so
+ the host has it before any create naming its ids. Where the host offers
+@@ -3812,9 +3814,9 @@ the host has it before any create naming its ids. Where the host offers
+ context, small chunk); else it is an aligned run of four, chunk `k` of 64 ids,
+ `1 + 64k` to `64 + 64k` (`RESOURCE_ID_CHUNK`: context, chunk), as a host from
+ before the bit takes. A process that makes a texture holds a chunk until its
+-close, so 64-id chunks let 255 texture-making processes run at once, fewer
++close, so 64-id chunks let 767 texture-making processes run at once, fewer
+ than the 1024 contexts the GPU addresses hold (a busy desktop held 74,
+-"Contexts"), where small chunks let 1020; the pool's ids are as many either way.
++"Contexts"), where small chunks let 3068; the pool's ids are as many either way.
+ The host reserves the pool's ids on its device as it makes the graphics device,
+ its first call on the device (`reserve_guest_texture_ids`,
+ `crates/reims-vgpu/src/graphics.rs`). The Vulkan platform is told the ids before
+diff --git a/guest/bundle/tools/tex_probe.m b/guest/bundle/tools/tex_probe.m
+index 8eeae2ab2c0bc37110d9553a2d2f7f4ad5da81e8..dae8332436952e66c930624ef1584b4e806975a2 100644
+--- a/guest/bundle/tools/tex_probe.m
++++ b/guest/bundle/tools/tex_probe.m
+@@ -3,7 +3,7 @@
+ //                       into it and back out into a second buffer, which is checked byte for byte
+ //   tex_probe hold N    N 4 x 4 textures made and held at once, then the copy above: prints how
+ //                       many were made, and their lowest and highest gpuResourceID, which must be
+-//                       distinct, non-zero and below 16381 (the host device's limit)
++//                       distinct, non-zero and below 49152 (the host device's limit)
+ //   tex_probe handler N the copy above, waited for only by its completed handler (no
+ //                       waitUntilCompleted), then N command buffers each filling a Shared buffer,
+ //                       committed at once and waited for only by their handlers, which must run
+@@ -13,7 +13,7 @@
+ //   tex_probe churn N   N times: a new 64 x 64 Private texture, one command buffer copying a
+ //                       pattern of its own through it, committed, and the texture let go before
+ //                       the buffer completes; each buffer must complete with its own bytes back
+-//                       (its texture outlives it on the host), and N past the device's 16320
++//                       (its texture outlives it on the host), and N past the device's 49088
+ //                       resource ids needs each texture's id back once it is gone
+ //   tex_probe big N     one command buffer of N fills, each 4 bytes of a Shared buffer with its
+ //                       own value, far larger than its queue's ring for large N, waited for by its
+@@ -85,7 +85,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
+-static const unsigned long kLimit = 16381;
++static const unsigned long kLimit = 49152;
+ 
+ // One phase's watchdog: it ends the process with HANG if `done` is not set 20 s after it starts.
+ struct watch {
