@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:15:52 +0000
+Subject: [PATCH] Bound no index of a runtime array by its one element
+
+MSL declares an array whose length the program chooses with one element, and
+SPIRV-Cross, which engines translate their HLSL with, writes every structured
+buffer so: `struct type_StructuredBuffer { T _m0[1]; }`, taken by reference.
+`air.buffer_size` is then one element's bytes, and a slot's window took it for
+the bound of an index the thread computes: `[0, 16)` of a buffer of any
+length.
+
+Nothing the translator emits is clamped to it, but a consumer of
+`buffer_reaches` that keeps a buffer's bytes in step for the window alone left
+every later element at the bytes an earlier frame had there. A shader that
+takes an index or an offset from such a buffer then reads any address.
+
+Take the size for a bound only where the object does not end in an array of
+one element, by its layout or, where the metadata has none, by an index whose
+second element the object does not hold. Any other is Whole.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs         |  2 +-
+ crates/metal2vulkan/src/memory/plan.rs       | 21 +++++-
+ crates/metal2vulkan/src/memory/plan/tests.rs | 67 ++++++++++++++++++++
+ crates/metal2vulkan/src/memory/provenance.rs | 19 ++++++
+ crates/metal2vulkan/src/memory/window.rs     |  9 +--
+ 5 files changed, 111 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index ea157c169faf6c3ea61ee4613ac9788d04843482..4ea531d10575fc9fef78e3b20e1bc133a61a3ada 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2532;
++pub const SEMANTICS_VERSION: u32 = 2533;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
+index f62e7fcb315f250105aad6921630ab69c75f7b1a..c31bb991760e75b84b84e3c4b5446d31a570c606 100644
+--- a/crates/metal2vulkan/src/memory/plan.rs
++++ b/crates/metal2vulkan/src/memory/plan.rs
+@@ -46,7 +46,7 @@ use super::provenance::{
+     ALIGN_LOG_CAP,
+ };
+ use super::window;
+-use crate::air::abi::{AbiInt, ImageblockArg, ImageblockKind, ParamRole};
++use crate::air::abi::{AbiInt, BufferArg, ImageblockArg, ImageblockKind, ParamRole};
+ use crate::air::ir::{
+     AddrSpace, Const, ConstId, GlobalId, InstId, InstKind, Type, TypeId, TypeLayouts, Value,
+     ValueId, ValueIndex,
+@@ -1049,13 +1049,30 @@ impl Planner<'_> {
+                 },
+                 wide: self.wide_access(&u),
+                 atomic: u.atomic,
+-                window: escaped_window(window::window(u.extent, arg.buffer_size, dynamic), &u),
++                window: escaped_window(
++                    window::window(u.extent, self.indexed_size(arg, &u), dynamic),
++                    &u,
++                ),
+                 guest_base: u.escapes || u.cross_compare,
+             });
+         }
+         Ok(slots)
+     }
+ 
++    /// The bytes reference parameter `arg`, whose root has uses `u`, bounds its indexed accesses
++    /// to: its stated size, but `None` where its object ends in a runtime array, which MSL can
++    /// only declare with one element. SPIRV-Cross writes every HLSL structured buffer so
++    /// (`struct { T _m0[1]; }`, taken by reference), and its shaders read as many elements as the
++    /// program bound. The layout says so, or, where the metadata has none, an index whose second
++    /// element the object does not hold.
++    fn indexed_size(&self, arg: &BufferArg, u: &RootUse) -> Option<u32> {
++        let layout = arg.layout.and_then(|s| self.e.structs.get(s.0 as usize));
++        let last = layout.and_then(|info| info.members.iter().max_by_key(|m| m.offset));
++        let runtime_array = last.is_some_and(|m| m.array_len == 1);
++        arg.buffer_size
++            .filter(|&size| !runtime_array && u.indexed_bytes <= u64::from(size))
++    }
++
+     /// A buffer table is a pointer to the argument table's own entries: it is only read, through
+     /// loads of whole entries (provenance refuses every other access). A table pointer that
+     /// escapes, merges with another root, or is compared across roots has no model (the entries are
+diff --git a/crates/metal2vulkan/src/memory/plan/tests.rs b/crates/metal2vulkan/src/memory/plan/tests.rs
+index 9a0e1357d06ff6b0d4091a3d127803fdc1767e78..c40e6f626fc6f06e547e1410e2b45e14eba1fee8 100644
+--- a/crates/metal2vulkan/src/memory/plan/tests.rs
++++ b/crates/metal2vulkan/src/memory/plan/tests.rs
+@@ -330,6 +330,73 @@ fn a_dynamic_index_is_whole_unless_the_parameter_is_a_sized_reference() {
+     }
+ }
+ 
++/// A reference to an object that ends in an array of one element bounds no index of it: such an
++/// array is a runtime array (SPIRV-Cross's `struct { T _m0[1]; }`). Its layout says so, or the
++/// index's stride, which the size holds only once past the array's start.
++#[test]
++fn a_dynamic_index_of_a_runtime_array_is_whole() {
++    let member = |offset, array_len| Member {
++        offset,
++        size: 16,
++        array_len,
++        layout: None,
++        kind: MemberKind::Plain,
++        render_target: None,
++        raster_order_group: None,
++        type_name: DiagName::new("uint"),
++        name: DiagName::new("n"),
++        key: crate::air::abi::UserKey(b"n".as_slice().into()),
++    };
++    let sized = |len| Window::Bounded { start: 0, len };
++    // The object's size, the array's start and its stride in the access, and the members' lengths
++    // the layout states, where there is one.
++    for (size, start, stride, members, want) in [
++        (16, 0, 16, None, Window::Whole),
++        (32, 16, 16, None, Window::Whole),
++        (32, 0, 16, None, sized(32)),
++        (48, 16, 16, None, sized(48)),
++        (48, 32, 4, Some([0, 0, 1]), Window::Whole),
++        (48, 32, 4, Some([0, 1, 0]), sized(48)),
++        (48, 32, 4, Some([0, 0, 0]), sized(48)),
++    ] {
++        let mut k = Kernel::new();
++        let role = match (buffer(0, AddrSpace::Constant, Some(size)), members) {
++            (ParamRole::Buffer(arg), Some(lens)) => {
++                let at = [0, 16, 32];
++                let members = at.into_iter().zip(lens).map(|(at, len)| member(at, len));
++                k.structs.push(StructInfo {
++                    members: members.collect(),
++                });
++                ParamRole::Buffer(BufferArg {
++                    layout: Some(StructRef(0)),
++                    ..arg
++                })
++            }
++            (role, _) => role,
++        };
++        k.param(AddrSpace::Constant, role);
++        k.param(AddrSpace::Device, buffer(1, AddrSpace::Device, None));
++        let e = k.build(|fb| {
++            let i8t = fb.module().int(8);
++            let i32t = fb.module().int(32);
++            let element = fb.module().array(i8t, stride);
++            let i = load(fb, i32t, fb.arg(1));
++            let start = fb.module().const_int(i32t, start);
++            let array = gep(fb, i8t, fb.arg(0), &[start]);
++            let p = gep(fb, element, array, &[i]);
++            let v = load(fb, i32t, p);
++            let out = fb.arg(1);
++            store(fb, v, out);
++            fb.ret(None);
++        });
++        assert_eq!(
++            window_of(&ok(&e), 0),
++            Some(want),
++            "{size} {start} {stride} {members:?}"
++        );
++    }
++}
++
+ /// A select of two parameters has both roots; each slot's window covers the access; the
+ /// roots are merged.
+ #[test]
+diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
+index 8199a3eb319aba4d1d2e650908a75f45c8469ea3..3780b87a7915667225b935c0dfc7b30f48039cd0 100644
+--- a/crates/metal2vulkan/src/memory/provenance.rs
++++ b/crates/metal2vulkan/src/memory/provenance.rs
+@@ -566,6 +566,10 @@ pub struct RootUse {
+     /// Some access reaches this root at an offset that is not one constant: an index the
+     /// thread computes (a dynamic multiple of a stride, or an offset not known at all).
+     pub indexed: bool,
++    /// The bytes an object at this root must hold for each index an access computes to have a
++    /// second element in it, 0 without such an access; `u64::MAX` where an access's shape does
++    /// not say its strides. An object that holds less is no bound of what is indexed.
++    pub indexed_bytes: u64,
+ }
+ 
+ impl Default for RootUse {
+@@ -583,10 +587,24 @@ impl Default for RootUse {
+             cross_compare: false,
+             dereferenced: false,
+             indexed: false,
++            indexed_bytes: 0,
+         }
+     }
+ }
+ 
++/// [`RootUse::indexed_bytes`] of one access at offsets of `shape`. The widest stride is the
++/// outermost index's, so the one a runtime array takes.
++fn indexed_bytes(shape: Shape) -> u64 {
++    match shape {
++        Shape::Empty | Shape::Exact(_) => 0,
++        Shape::Strided { base, strides } => match (u64::try_from(base), strides.iter().next()) {
++            (Ok(base), Some(widest)) => base.saturating_add(widest.saturating_mul(2)),
++            _ => u64::MAX,
++        },
++        Shape::Top => u64::MAX,
++    }
++}
++
+ /// How an instruction touches memory through a pointer operand.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Touch {
+@@ -3136,6 +3154,7 @@ impl Walk<'_, '_> {
+             u.extent = u.extent.join(extent);
+             u.typed &= typed;
+             u.indexed |= !matches!(fact.shape, Shape::Exact(_));
++            u.indexed_bytes = u.indexed_bytes.max(indexed_bytes(fact.shape));
+         }
+         Ok(())
+     }
+diff --git a/crates/metal2vulkan/src/memory/window.rs b/crates/metal2vulkan/src/memory/window.rs
+index 93340c85500ae10b339a7285fcc35ed944253c1f..962173cef6316b44a8ccabc61236421061165cbf 100644
+--- a/crates/metal2vulkan/src/memory/window.rs
++++ b/crates/metal2vulkan/src/memory/window.rs
+@@ -12,15 +12,16 @@
+ //! - Otherwise a reference parameter (`air.buffer_size`: a sized pointee, `constant T&`) bounds
+ //!   its Metal-defined accesses to `[0, buffer_size)`; a constant access outside the object is
+ //!   not Metal-defined and is contained, not covered. `air.arg_type_size` does not bound anything:
+-//!   it is the pointee *element* size of an unsized pointer parameter too.
++//!   it is the pointee *element* size of an unsized pointer parameter too. Nor does the size of an
++//!   object that ends in a runtime array, declared with one element (`Planner::indexed_size`).
+ //! - Otherwise `Whole`.
+ 
+ use super::provenance::Extent;
+ use crate::pipeline::interface::Window;
+ 
+-/// The window of a slot whose accesses cover `extent`, for a parameter stating `buffer_size`,
+-/// in a function with (`dynamic`) or without any dynamic root. `None` when the slot is never
+-/// accessed.
++/// The window of a slot whose accesses cover `extent`, for a parameter whose object bounds its
++/// indexed accesses to `buffer_size` bytes, in a function with (`dynamic`) or without any dynamic
++/// root. `None` when the slot is never accessed.
+ pub fn window(extent: Extent, buffer_size: Option<u32>, dynamic: bool) -> Option<Window> {
+     if extent == Extent::Empty {
+         return None;
