@@ -1,0 +1,1428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 13:05:24 +0000
+Subject: [PATCH] copied: sync the vertices a draw names, not the rest of their
+ buffer
+
+Of a vertex buffer of the fixed-function fetch, a draw noted every byte from
+the bind offset to the buffer's end, and an engine that places its meshes in
+buffers of a mebibyte or two has most of what its commits compared there. A
+direct draw now notes the elements its counts name, by the layout's stride
+and step: the vertices of a run, the instances from the base one on, and,
+of an indexed draw, those between the least and the most its indices name.
+The commit reads the indices in the index buffer's pages, so what the CPU
+wrote there until then counts, and falls back to the buffer's end where the
+pages may not hold them: the GPU writes them in this command buffer or in
+one in flight, the pages are read-only ones, or the stride is set per bind.
+
+The bytes noted are counted by what said which of them, so that a log says
+what is left; the first import made as a copy writes its reason and what the
+driver imports on stderr, where a host that takes no log keeps it; and the
+line of what the passes cost comes every 10 s, not every minute, so that a
+short stretch the GPU falls behind in shows.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/reims-vgpu-vulkan/src/answer.rs        |  11 +
+ .../src/rt_platform/buffer.rs                 |  15 +-
+ .../src/rt_platform/compute.rs                |   2 +-
+ .../src/rt_platform/copied.rs                 | 134 +++--
+ .../src/rt_platform/copied/drawn.rs           | 480 ++++++++++++++++++
+ .../src/rt_platform/copied/slots.rs           | 144 +++++-
+ .../src/rt_platform/device.rs                 |   8 +-
+ .../src/rt_platform/render.rs                 | 206 +++++++-
+ .../src/rt_platform/render_pipeline.rs        |  15 +-
+ crates/reims-vgpu/src/graphics.rs             |  19 +-
+ 10 files changed, 952 insertions(+), 82 deletions(-)
+ create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/copied/drawn.rs
+
+diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
+index ba8e3a7770a6d83eb1718fbf5fa41f711931e2c8..130e96790d432c07fedf5ff0c87ce0a5e09f8fa1 100644
+--- a/crates/reims-vgpu-vulkan/src/answer.rs
++++ b/crates/reims-vgpu-vulkan/src/answer.rs
+@@ -498,6 +498,17 @@ pub fn write_counts() {
+ /// most this old then, where a reset, an ask or the exit did not write them later.
+ pub const COUNTS_REWRITE: std::time::Duration = std::time::Duration::from_secs(60);
+ 
++/// How long `reims-vgpu`'s thread of the counts waits before each line of what rt's passes cost
++/// ([`write_passes`]), of which every [`COUNTS_REWRITE`] is a whole number: a stretch of a few
++/// seconds the GPU falls behind in shows in it, where a minute's hides it.
++pub const PASS_LINE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
++
++/// Writes what rt's passes cost since the line last said so
++/// (`rt_platform::device::write_pass_line`).
++pub fn write_passes() {
++    crate::rt_platform::device::write_pass_line();
++}
++
+ /// Writes the counts line ([`counts_line`]), rt's metrics folded in first, where it changed
+ /// since it was last written, and nothing else: the repeats' line and rt's diagnostic lines,
+ /// which a reset, the exit and an ask write with it ([`write_counts`]), each say what came since
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index cd03f0bd9a8a1bcb7c24c4b4389583c7ca7a8dc7..6f63f0cd09dd7292964c83c3a776a3e4f68fcc79 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -2846,15 +2846,16 @@ fn copied(
+             (homes.0.lock()).insert(block.id, Mapped { first, again: None });
+             super::diag::copy_made(block.id);
+             crate::answer::count_kind(IMPORTS_COPIED);
+-            // A warning: each commit pays for the copies, and why the driver took no import of the
++            // A line of its own: each commit pays for the copies, and why the driver took no import of the
+             // pages is what tells whether it has to.
++            // On stderr, whatever the host does with the log.
+             if !COPIED_SAID.swap(true, Ordering::Relaxed) {
+-                log::warn!(
+-                    target: TARGET,
+-                    "{sel}: the pages of a no-copy buffer or heap were imported as a copy ({why}), \
+-                     synced at each commit and completion; each such import is counted from here \
+-                     ({IMPORTS_COPIED})"
+-                );
++                super::unbuilt::say(&format!(
++                    "reims-vgpu: {sel}: the pages of a no-copy buffer or heap were imported as a \
++                     copy ({why}), synced at each commit and completion; each such import is \
++                     counted from here ({IMPORTS_COPIED}); {}\n",
++                    device.rt().import_report()
++                ));
+             }
+             Some((block, 0))
+         }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index e2f0c9b448aacc3218d99c44246d5157bb22efd3..89248d2d5c2bd50803c17b5a7b354ef735aa56d9 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -595,7 +595,7 @@ impl RtObj<RtComputeEncoder> {
+         }
+         if dispatch && let Some((reaches, writable)) = &open.reaches {
+             let (reaches, writable) = (Arc::clone(reaches), *writable);
+-            (open.copied).reach(reaches.first(), writable, self.kept.copies());
++            (open.copied).reach(reaches.first(), writable, None, self.kept.copies());
+         }
+         let stopped = self.command(&mut open, cmd).err();
+         let functions = match (&stopped, &open.kernel) {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index a035602bb70d4c871efe2bd66208f3c89ca94556..9676b7570639807837d5753647b542b26503020b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -53,8 +53,12 @@
+ //!   draw or dispatch, the bytes the function reaches from the bind offset, as rt's translator
+ //!   proves them (rt's `buffer_reaches`): a `constant T&`'s are `T`'s, a vertex buffer's of the
+ //!   fixed-function fetch those from the offset on, and a pointer's indexed by a value every byte
+-//!   of the buffer, as every slot's are where a function reaches memory through an address. A
+-//!   direct draw's index buffer notes the indices drawn. A buffer the pipeline can write or bound
++//!   of the buffer, as every slot's are where a function reaches memory through an address. Of
++//!   those from the offset on, a direct draw notes the ones its vertices or instances fetch
++//!   ([`drawn`]): an indexed draw's are the ones between the least and the most its indices name,
++//!   read at the commit in the index buffer's pages, or all where the pages may not hold them (the
++//!   GPU writes them in this command buffer or one in flight) or where there are fewer than the
++//!   indices take. A direct draw's index buffer notes the indices drawn. A buffer the pipeline can write or bound
+ //!   to an object or mesh function's slot, an index buffer of any other draw, an
+ //!   indirect, tessellation factor or visibility result buffer, a synchronize of a buffer, a copy between a buffer and a texture of a combined depth and
+ //!   stencil format with no option, which names neither aspect's bytes, and a buffer declared
+@@ -255,7 +259,8 @@
+ //! into a copy whose writes are dropped ([`STORE_OUTS_CODE`]), and the nanoseconds the syncs took
+ //! ([`SYNC_NS_CODE`]); by kind ([`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`]), the commits that
+ //! use a copy, the bytes the syncs went through (the writable copies' compared, the read-only
+-//! ones' written, the unchanging ones' written again), and their nanoseconds, of which the
++//! ones' written, the unchanging ones' written again), the bytes noted for reading by what said
++//! which ([`NOTED_BYTES_CODES`]), and their nanoseconds, of which the
+ //! writable copies' completions' part ([`MERGE_NS_CODE`]); the most KiB the live copies' blocks
+ //! and their bases held at once ([`LIVE_MOST_KIB_CODE`], [`BASE_MOST_KIB_CODE`]); the commits and
+ //! bytes of the read-only copies by the guest's why ([`WHY_COMMITS_CODES`],
+@@ -288,6 +293,7 @@ use super::RtPlatform;
+ use super::buffer::RtBuffer;
+ use super::heap::RtHeap;
+ 
++pub(super) mod drawn;
+ mod pool;
+ pub(super) mod slots;
+ 
+@@ -441,6 +447,38 @@ pub const WHOLE_REACH_BYTES_CODE: &str = "rt-copied-whole-reach-bytes";
+ /// write their copy (no degradation).
+ pub const WRITTEN_REACH_BYTES_CODE: &str = "rt-copied-written-reach-bytes";
+ 
++/// The codes whose counts are the bytes the draws and dispatches noted for reading in buffers over
++/// copies, in whole chunks, by what said which ([`Noted`]; no degradation). A chunk several note
++/// is counted for each, where [`BYTES_CODES`] counts it once a commit.
++pub const NOTED_BYTES_CODES: [&str; 6] = [
++    "rt-copied-noted-whole-bytes",
++    "rt-copied-noted-from-offset-bytes",
++    "rt-copied-noted-bounded-bytes",
++    "rt-copied-noted-vertices-bytes",
++    "rt-copied-noted-indices-bytes",
++    "rt-copied-noted-textures-bytes",
++];
++
++/// What said which bytes of a copy a use reads, as [`NOTED_BYTES_CODES`] tells them apart.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Noted {
++    /// Nothing: every byte of the buffer.
++    Whole,
++    /// The bind offset alone: every byte from it on.
++    FromOffset,
++    /// The function's accesses, from the bind offset.
++    Bounded,
++    /// The draw's vertices or instances, of a vertex buffer.
++    Vertices,
++    /// The draw's index count.
++    Indices,
++    /// The bytes a texture lies over.
++    Textures,
++}
++
++/// The counters of [`NOTED_BYTES_CODES`].
++static NOTED_BYTES: [Counter; 6] = Counter::each(NOTED_BYTES_CODES);
++
+ /// The counters of the codes the commits and the completions count at each sync, with no lock
+ /// (`crate::answer::Counter`): [`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`],
+ /// [`WHY_COMMITS_CODES`], [`WHY_BYTES_CODES`], [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`],
+@@ -1212,7 +1250,37 @@ impl PartSynced {
+ /// for the command buffers that use it"), noted by its encoders as they set or declare an object
+ /// over one, and taken at its commit.
+ #[derive(Clone, Default)]
+-pub struct Used(Arc<Mutex<Vec<CopyUse>>>);
++pub struct Used(Arc<Mutex<Uses>>);
++
++/// What [`Used`] holds.
++#[derive(Default)]
++struct Uses {
++    copies: Vec<CopyUse>,
++    /// The indexed draws whose vertices [`Used::take`] notes.
++    indexed: drawn::IndexedDraws,
++}
++
++/// Notes `note` of the use of `copied` in `used`, its first or one more; a first that reaches no
++/// byte and names no buffer with a device copy is not kept.
++fn noted(used: &mut Vec<CopyUse>, copied: &Arc<Copied>, note: impl FnOnce(&mut CopyUse)) {
++    match used.iter_mut().find(|u| Arc::ptr_eq(&u.copied, copied)) {
++        Some(u) => note(u),
++        None => {
++            let mut use_ = CopyUse {
++                copied: Arc::clone(copied),
++                reads: Ranges::EMPTY,
++                writes: Ranges::EMPTY,
++                writes_live: true,
++                named: Vec::new(),
++                had_named: false,
++            };
++            note(&mut use_);
++            if !use_.reads.is_empty() || !use_.writes.is_empty() || !use_.named.is_empty() {
++                used.push(use_);
++            }
++        }
++    }
++}
+ 
+ impl Used {
+     /// The command buffer uses `copied`, where it is a copy (an object over none holds `None`), in
+@@ -1229,27 +1297,9 @@ impl Used {
+         });
+     }
+ 
+-    /// Notes `note` of the command buffer's use of `copied`, its first or one more; a first that
+-    /// reaches no byte and names no buffer with a device copy is not kept.
++    /// Notes `note` of the command buffer's use of `copied` ([`noted`]).
+     fn note(&self, copied: &Arc<Copied>, note: impl FnOnce(&mut CopyUse)) {
+-        let mut used = self.0.lock();
+-        match used.iter_mut().find(|u| Arc::ptr_eq(&u.copied, copied)) {
+-            Some(u) => note(u),
+-            None => {
+-                let mut use_ = CopyUse {
+-                    copied: Arc::clone(copied),
+-                    reads: Ranges::EMPTY,
+-                    writes: Ranges::EMPTY,
+-                    writes_live: true,
+-                    named: Vec::new(),
+-                    had_named: false,
+-                };
+-                note(&mut use_);
+-                if !use_.reads.is_empty() || !use_.writes.is_empty() || !use_.named.is_empty() {
+-                    used.push(use_);
+-                }
+-            }
+-        }
++        noted(&mut self.0.lock().copies, copied, note);
+     }
+ 
+     /// The command buffer uses a Managed buffer with a device copy over `copied`, whose ranges
+@@ -1362,7 +1412,11 @@ impl Used {
+     /// clamped to the buffer's.
+     pub(super) fn buffer_read_at(&self, buffer: &RtBuffer, offset: u64, len: u64) {
+         let end = offset.saturating_add(len).min(buffer.byte_length());
+-        self.buffer_ranges(buffer, false, std::iter::once(offset.min(end)..end));
++        let bytes = offset.min(end)..end;
++        if buffer.copied().is_some() {
++            NOTED_BYTES[Noted::Indices as usize].count_by(bytes.end - bytes.start);
++        }
++        self.buffer_ranges(buffer, false, std::iter::once(bytes));
+     }
+ 
+     /// The command buffer's work uses `texture`, writing where `writes`: the bytes of its copy it
+@@ -1411,7 +1465,12 @@ impl Used {
+             let buffer = buffer.upgrade()?;
+             Some((buffer.rt().offset(), buffer.byte_length(), bytes))
+         });
+-        self.add_span(copied, writes, texture_span(over, texture.is_two_plane()));
++        let span = texture_span(over, texture.is_two_plane());
++        if let Some((_, bytes)) = span.as_ref().filter(|_| !writes) {
++            let len = bytes.end.saturating_sub(bytes.start);
++            NOTED_BYTES[Noted::Textures as usize].count_by(len);
++        }
++        self.add_span(copied, writes, span);
+     }
+ 
+     /// The command buffer uses `heap`, whose resources its work can write: its copy, where it lies
+@@ -1458,9 +1517,15 @@ impl Used {
+         out
+     }
+ 
+-    /// The copies used, taken: none is used since.
++    /// The copies used, taken: none is used since. The vertices of its indexed draws are noted
++    /// here, at the commit, by what the index buffers hold now ([`drawn`]).
+     pub(super) fn take(&self) -> Vec<CopyUse> {
+-        std::mem::take(&mut *self.0.lock())
++        let Uses {
++            mut copies,
++            indexed,
++        } = std::mem::take(&mut *self.0.lock());
++        indexed.note(&mut copies);
++        copies
+     }
+ }
+ 
+@@ -1702,15 +1767,16 @@ pub(super) fn before_cpu_write(texture: &super::texture::RtTexture) {
+     sync_in(&used.take(), false);
+ }
+ 
+-/// Tracks writing commits in flight over [`Kind::Drops`] copies so their `writers_in_flight` count
+-/// is always released when the command buffer completes or is dropped on a refused commit.
++/// Tracks writing commits in flight over [`Kind::Drops`] and [`Kind::Merges`] copies so their
++/// `writers_in_flight` count is always released when the command buffer completes or is dropped on
++/// a refused commit.
+ struct InFlightDrops(Vec<Arc<Copied>>);
+ 
+ impl InFlightDrops {
+     fn new(copies: &[CopyUse]) -> InFlightDrops {
+         let tracked: Vec<Arc<Copied>> = copies
+             .iter()
+-            .filter(|u| u.is_written() && u.copied.kind == Kind::Drops)
++            .filter(|u| u.is_written() && matches!(u.copied.kind, Kind::Drops | Kind::Merges))
+             .map(|u| {
+                 u.copied.writers_in_flight.fetch_add(1, Ordering::AcqRel);
+                 u.copied.gpu_dirty.store(true, Ordering::Release);
+@@ -2069,8 +2135,8 @@ pub struct Copied {
+     /// For [`Kind::Drops`]: whether a command buffer whose uses can write the copy was committed
+     /// since the copy was last written whole with none in flight ([`Self::copy_drops`]).
+     gpu_dirty: AtomicBool,
+-    /// For [`Kind::Drops`]: how many committed command buffers with a writing use are still in
+-    /// flight over this copy.
++    /// For [`Kind::Drops`] and [`Kind::Merges`]: how many committed command buffers with a writing
++    /// use are still in flight over this copy, their writes not yet merged back into its pages.
+     writers_in_flight: AtomicUsize,
+     /// When `true`, cache read-only chunks in CPU-cached [`Self::base`] on first sync instead of
+     /// repeatedly reading from `self.copy` (avoids ~20x slower uncached/WC `vkMapMemory` reads).
+@@ -2644,7 +2710,7 @@ mod tests {
+     /// # Safety
+     ///
+     /// As `Copied::new`'s for `home`.
+-    unsafe fn copy_of(home: NonNull<u8>, len: usize, kind: Kind) -> Option<Copied> {
++    pub(super) unsafe fn copy_of(home: NonNull<u8>, len: usize, kind: Kind) -> Option<Copied> {
+         let memory = vec![0xeeee_eeee_eeee_eeee_u64; (len + TAIL) / 8].leak();
+         let cap = memory.len() * 8;
+         let copy = NonNull::new(memory.as_mut_ptr().cast::<u8>()).expect("the memory");
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied/drawn.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied/drawn.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e8c51c69467e59fd948e5cabc00f6debac28a56
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied/drawn.rs
+@@ -0,0 +1,480 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! The vertices a direct draw fetches of the vertex buffers bound over copies (`super`'s docs, "By
++//! the bytes each use reaches"): a layout's stride and step say which elements ([`Stream`]), the
++//! draw which vertices and instances ([`Drawn`]). An indexed draw's vertices are the ones its
++//! indices name, which the commit reads in the index buffer's pages ([`named_by`]), as the syncs
++//! do, so what the CPU writes there until the commit counts.
++
++use std::collections::BTreeMap;
++use std::ops::Range;
++use std::sync::Arc;
++use std::sync::atomic::Ordering;
++
++use metal2vulkan::metal::VertexStepFunction;
++use metal2vulkan_runtime as rt;
++
++use crate::core::num::{ToU64 as _, ToUsize as _};
++
++use super::{CHUNK, Copied, CopyUse, Kind, Ranges, noted};
++
++/// The bytes of the longest vertex format (`MTLVertexFormatFloat4`).
++const LONGEST_FORMAT: u64 = 16;
++
++/// What an element of a [`Stream`] is one of.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Step {
++    /// A vertex.
++    Vertex,
++    /// So many instances.
++    Instances(u32),
++}
++
++/// One layout of a vertex descriptor, as the bytes its attributes' fetches reach.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Stream {
++    /// The bytes from an element to the next.
++    stride: u32,
++    /// The bytes from an element's first to past the last its attributes may reach.
++    extent: u64,
++    step: Step,
++}
++
++impl Stream {
++    /// The layout of buffer `slot` in `v`: `None` where a draw's counts do not say its elements (a
++    /// stride set per bind, a constant or per-patch step, a rate of 0) or no attribute reads it.
++    pub(super) fn of(v: &rt::VertexDescriptor, slot: u32) -> Option<Stream> {
++        let layout = v.layouts.get(&slot)?;
++        let last = (v.attributes.values())
++            .filter(|a| a.buffer_index == slot)
++            .map(|a| a.offset)
++            .max()?;
++        let step = match layout.step_function {
++            VertexStepFunction::PerVertex => Step::Vertex,
++            VertexStepFunction::PerInstance if layout.step_rate > 0 => {
++                Step::Instances(layout.step_rate)
++            }
++            _ => return None,
++        };
++        Some(Stream {
++            stride: layout.stride?,
++            extent: u64::from(last) + LONGEST_FORMAT,
++            step,
++        })
++    }
++
++    /// The bytes of the elements `first..=last` in `buffer`, the bytes from the bind offset to the
++    /// buffer's end, clamped to them.
++    fn elements(self, buffer: &Range<u64>, first: i64, last: i64) -> Range<u64> {
++        let at = |element: i64, past: u64| {
++            let element = u64::try_from(element).unwrap_or(0);
++            (element.saturating_mul(u64::from(self.stride)))
++                .saturating_add(past)
++                .saturating_add(buffer.start)
++                .min(buffer.end)
++        };
++        at(first, 0)..at(last, self.extent)
++    }
++}
++
++/// The vertices of a direct draw.
++#[derive(Clone, Copy)]
++pub(in super::super) enum DrawnVertices<'a> {
++    /// `count` from `first`.
++    Run { first: u64, count: u64 },
++    /// Those the indices name.
++    Named(Indices<'a>),
++    /// Any: the indices lie over no copy whose pages say them.
++    Any,
++}
++
++/// The indices of a direct draw, in the pages of a copy.
++#[derive(Clone, Copy)]
++pub(in super::super) struct Indices<'a> {
++    pub copied: &'a Arc<Copied>,
++    /// The first index's byte in the copy.
++    pub at: u64,
++    pub count: u64,
++    /// Whether each takes 4 bytes, not 2.
++    pub wide: bool,
++    /// Whether the draw is of strips, which the index of all ones ends.
++    pub strips: bool,
++    pub base_vertex: i64,
++}
++
++/// What a direct draw fetches of its vertex buffers.
++#[derive(Clone)]
++pub(in super::super) struct Drawn<'a> {
++    pub vertices: DrawnVertices<'a>,
++    pub instances: Range<u64>,
++}
++
++/// What [`Drawn::reaches`] says of a stream.
++pub(super) enum StreamReach {
++    /// These bytes.
++    Bytes(Range<u64>),
++    /// Those of the vertices the draw's indices name.
++    Named,
++}
++
++impl Drawn<'_> {
++    /// The bytes the draw reaches of `stream` in `buffer`, the bytes from the bind offset to the
++    /// buffer's end.
++    pub(super) fn reaches(&self, stream: Stream, buffer: &Range<u64>) -> StreamReach {
++        let (first, count) = match (stream.step, self.vertices) {
++            (Step::Vertex, DrawnVertices::Run { first, count }) => (first, count),
++            (Step::Vertex, DrawnVertices::Named(_)) => return StreamReach::Named,
++            (Step::Vertex, DrawnVertices::Any) => return StreamReach::Bytes(buffer.clone()),
++            (Step::Instances(rate), _) => {
++                let all = &self.instances;
++                let count = all.end.saturating_sub(all.start).div_ceil(u64::from(rate));
++                (all.start, count)
++            }
++        };
++        let Some(last) = count.checked_sub(1) else {
++            return StreamReach::Bytes(buffer.start..buffer.start);
++        };
++        let signed = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
++        let past = first.saturating_add(last);
++        StreamReach::Bytes(stream.elements(buffer, signed(first), signed(past)))
++    }
++}
++
++/// The indices of a draw whose vertices its command buffer's commit asks them for.
++struct IndexedDraw {
++    copied: Arc<Copied>,
++    at: u64,
++    count: u64,
++    wide: bool,
++    strips: bool,
++    base_vertex: i64,
++    /// Its streams, in [`IndexedDraws::streams`].
++    streams: Range<usize>,
++}
++
++/// A per-vertex stream of an indexed draw, in a copy.
++struct NamedStream {
++    copied: Arc<Copied>,
++    /// The bytes of the copy from the bind offset to the buffer's end.
++    buffer: Range<u64>,
++    stream: Stream,
++}
++
++/// The indexed draws of a command buffer whose vertices are read at its commit.
++#[derive(Default)]
++pub(super) struct IndexedDraws {
++    draws: Vec<IndexedDraw>,
++    streams: Vec<NamedStream>,
++}
++
++impl IndexedDraws {
++    /// A draw of `indices` that fetches `streams`, each its copy, its bytes there from the bind
++    /// offset to its buffer's end, and its layout.
++    pub(super) fn add<'a>(
++        &mut self,
++        indices: Indices<'_>,
++        streams: impl Iterator<Item = (&'a Arc<Copied>, Range<u64>, Stream)>,
++    ) {
++        let first = self.streams.len();
++        (self.streams).extend(streams.map(|(copied, buffer, stream)| NamedStream {
++            copied: Arc::clone(copied),
++            buffer,
++            stream,
++        }));
++        self.draws.push(IndexedDraw {
++            copied: Arc::clone(indices.copied),
++            at: indices.at,
++            count: indices.count,
++            wide: indices.wide,
++            strips: indices.strips,
++            base_vertex: indices.base_vertex,
++            streams: first..self.streams.len(),
++        });
++    }
++
++    /// Notes in `copies`, the command buffer's uses, the bytes of the vertices each draw's indices
++    /// name; every byte from the bind offset on where the pages do not say them.
++    pub(super) fn note(&self, copies: &mut Vec<CopyUse>) {
++        let mut read = BTreeMap::new();
++        let mut bytes_noted = 0;
++        for draw in &self.draws {
++            let indices = (Arc::as_ptr(&draw.copied), draw.at, draw.count);
++            let named = *(read.entry((indices, draw.wide, draw.strips)))
++                .or_insert_with(|| named_by(draw, copies));
++            for s in self.streams.get(draw.streams.clone()).unwrap_or_default() {
++                let bytes = match named {
++                    Named::Any => s.buffer.clone(),
++                    Named::None => continue,
++                    Named::Vertices(least, most) => {
++                        let of = |n: u32| i64::from(n).saturating_add(draw.base_vertex);
++                        // A base that takes the least below the buffer names no vertex of it.
++                        s.stream.elements(&s.buffer, of(least), of(most))
++                    }
++                };
++                let len = s.copied.len.to_u64();
++                let bytes = bytes.start.min(len).to_usize()..bytes.end.min(len).to_usize();
++                if bytes.is_empty() {
++                    continue;
++                }
++                bytes_noted += bytes.len().to_u64();
++                noted(copies, &s.copied, |u| u.reads.add(bytes));
++            }
++        }
++        super::NOTED_BYTES[super::Noted::Vertices as usize].count_by(bytes_noted);
++    }
++}
++
++/// The vertices a draw's indices name, before its base vertex.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Named {
++    /// None: every index ends a strip.
++    None,
++    /// None below the first nor above the second.
++    Vertices(u32, u32),
++    /// Unknown.
++    Any,
++}
++
++/// The vertices `draw`'s indices name in the pages of their copy, which hold what the GPU reads
++/// once the commit synced them: unknown where the GPU's own writes may not be there yet, by a
++/// command buffer in flight or by this one, whose uses are `copies`.
++fn named_by(draw: &IndexedDraw, copies: &[CopyUse]) -> Named {
++    let copied = &draw.copied;
++    let size: u64 = if draw.wide { 4 } else { 2 };
++    let end = (draw.count.checked_mul(size)).and_then(|bytes| bytes.checked_add(draw.at));
++    let Some(end) = end.filter(|&end| end <= copied.len.to_u64()) else {
++        return Named::Any;
++    };
++    if copied.kind != Kind::Merges || !draw.at.is_multiple_of(size) {
++        return Named::Any;
++    }
++    let bytes = draw.at.to_usize()..end.to_usize();
++    let chunks = bytes.start / CHUNK..bytes.end.div_ceil(CHUNK);
++    let written = |u: &CopyUse| {
++        let none = Ranges::EMPTY;
++        let mut runs = u.writes.chunks(&none, copied.len);
++        runs.any(|run| run.start < chunks.end && chunks.start < run.end)
++    };
++    if copies
++        .iter()
++        .any(|u| Arc::ptr_eq(&u.copied, copied) && written(u))
++    {
++        return Named::Any;
++    }
++    if copied.writers_in_flight.load(Ordering::Acquire) > 0 {
++        let base = copied.base.lock();
++        if chunks.clone().any(|chunk| base.is_given(chunk)) {
++            return Named::Any;
++        }
++    }
++    // SAFETY: the bytes lie in the pages, readable until the copy goes, from a multiple of the
++    // index's size on; the pages are of whole chunks.
++    let from = unsafe { copied.home.as_ptr().cast_const().add(bytes.start) };
++    let count = draw.count.to_usize();
++    // SAFETY: as above.
++    let (least, most) = unsafe {
++        match draw.wide {
++            false => {
++                let (least, most) = bounds::<u16>(from.cast(), count, draw.strips);
++                (u32::from(least), u32::from(most))
++            }
++            true => bounds::<u32>(from.cast(), count, draw.strips),
++        }
++    };
++    match least <= most {
++        true => Named::Vertices(least, most),
++        false => Named::None,
++    }
++}
++
++/// An index's type.
++trait Index: Copy + Ord {
++    const LEAST: Self;
++    /// All ones, which ends a strip.
++    const MOST: Self;
++}
++
++impl Index for u16 {
++    const LEAST: u16 = 0;
++    const MOST: u16 = u16::MAX;
++}
++
++impl Index for u32 {
++    const LEAST: u32 = 0;
++    const MOST: u32 = u32::MAX;
++}
++
++/// The least and the most of the `count` indices at `from`, those that end a strip left out where
++/// `strips`; the least above the most where there is none.
++///
++/// # Safety
++///
++/// The indices are readable, aligned to their size; others may write them meanwhile, so each is
++/// read once, into memory of its own.
++unsafe fn bounds<T: Index>(from: *const T, count: usize, strips: bool) -> (T, T) {
++    /// The indices read at a time.
++    const RUN: usize = 64;
++    let (mut least, mut most) = ([T::MOST; RUN], [T::LEAST; RUN]);
++    let mut run = [T::LEAST; RUN];
++    let mut some = false;
++    let mut at = 0;
++    while at < count {
++        let len = RUN.min(count - at);
++        // SAFETY: the caller's, `at + len` being at most `count`.
++        unsafe { std::ptr::copy_nonoverlapping(from.add(at), run.as_mut_ptr(), len) };
++        at += len;
++        // The rest of a short run holds its own first.
++        let first = run[0];
++        run[len..].fill(first);
++        if strips {
++            for ((least, most), &index) in least.iter_mut().zip(&mut most).zip(&run) {
++                // One that ends a strip is no lower than any least.
++                *least = (*least).min(index);
++                *most = (*most).max(if index == T::MOST { T::LEAST } else { index });
++            }
++            some = some || run.iter().any(|&index| index != T::MOST);
++        } else {
++            for ((least, most), &index) in least.iter_mut().zip(&mut most).zip(&run) {
++                *least = (*least).min(index);
++                *most = (*most).max(index);
++            }
++            some = true;
++        }
++    }
++    if !some {
++        return (T::MOST, T::LEAST);
++    }
++    let least = least.into_iter().fold(T::MOST, T::min);
++    (least, most.into_iter().fold(T::LEAST, T::max))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// [`bounds`] of `indices`.
++    fn of<T: Index>(indices: &[T], strips: bool) -> (T, T) {
++        // SAFETY: a slice's.
++        unsafe { bounds(indices.as_ptr(), indices.len(), strips) }
++    }
++
++    #[test]
++    fn the_bounds_are_the_least_and_the_most_index_wherever_they_lie() {
++        for count in [1, 3, 63, 64, 65, 200] {
++            for at in [0, count / 2, count - 1] {
++                let mut narrow = vec![500_u16; count];
++                let mut wide = vec![70_000_u32; count];
++                (narrow[at], wide[at]) = (7, 9);
++                let alone = count == 1;
++                assert_eq!(of(&narrow, false), (7, if alone { 7 } else { 500 }));
++                assert_eq!(of(&wide, true), (9, if alone { 9 } else { 70_000 }));
++                (narrow[at], wide[at]) = (900, 90_000);
++                assert_eq!(of(&narrow, true).1, 900);
++                assert_eq!(of(&wide, false).1, 90_000);
++            }
++        }
++    }
++
++    #[test]
++    fn an_index_of_all_ones_ends_a_strip_and_names_a_vertex_of_a_list() {
++        let indices = [3, u16::MAX, 8, 5];
++        assert_eq!(of(&indices, true), (3, 8));
++        assert_eq!(of(&indices, false), (3, u16::MAX));
++        let (least, most) = of(&[u32::MAX; 70], true);
++        assert!(least > most);
++        let (least, most) = of::<u16>(&[], false);
++        assert!(least > most);
++    }
++
++    /// An indexed draw's vertices are read in the pages where the GPU's writes cannot be missing
++    /// from them, and are any where they can: the command buffer writes the indices, one in flight
++    /// may, or they lie past the pages or between two of them.
++    #[test]
++    fn an_indexed_draw_reads_its_indices_where_the_pages_hold_them() -> Result<(), &'static str> {
++        const CHUNKS: usize = 8;
++        let mut pages = vec![0_u64; CHUNKS * super::super::WORDS];
++        let len = CHUNKS * CHUNK;
++        let home = std::ptr::NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: `pages` outlives the copy.
++        let copied = unsafe { super::super::tests::copy_of(home, len, Kind::Merges) };
++        let copied = Arc::new(copied.ok_or("copy")?);
++        // Vertices of a chunk each from the third chunk on; the draw names its second and third.
++        let indices = [2_u16, 1, u16::MAX, 2];
++        // SAFETY: the indices lie in the pages' first chunk.
++        unsafe { (home.as_ptr().cast::<u16>()).copy_from(indices.as_ptr(), indices.len()) };
++        let stream = Stream {
++            stride: u32::try_from(CHUNK).map_err(|_| "stride")?,
++            extent: 16,
++            step: Step::Vertex,
++        };
++        let from = 2 * CHUNK.to_u64();
++        let reads = |at: u64, count: u64, writes: Option<Range<usize>>| {
++            let mut draws = IndexedDraws::default();
++            let indices = Indices {
++                copied: &copied,
++                at,
++                count,
++                wide: false,
++                strips: true,
++                base_vertex: 0,
++            };
++            let streams = [(&copied, from..len.to_u64(), stream)];
++            draws.add(indices, streams.into_iter());
++            let mut copies = Vec::new();
++            if let Some(bytes) = writes {
++                noted(&mut copies, &copied, |u| u.writes.add(bytes));
++            }
++            draws.note(&mut copies);
++            let chunks = |u: &CopyUse| -> Vec<_> { u.reads.chunks(&Ranges::EMPTY, len).collect() };
++            copies.first().map(chunks).unwrap_or_default()
++        };
++        let named = vec![3..5];
++        let any = vec![2..CHUNKS];
++        assert_eq!(reads(0, 4, None), named);
++        assert!(reads(4, 1, None).is_empty(), "no vertex");
++        assert_eq!(reads(0, 4, Some(CHUNK..CHUNK + 1)), named, "another chunk");
++        assert_eq!(reads(0, 4, Some(0..1)), any, "its own writes");
++        assert_eq!(reads(1, 1, None), any, "between two");
++        assert_eq!(reads(len.to_u64() - 2, 2, None), any, "past the pages");
++        // A writer in flight of the indices' chunk, whose commit gave it its base.
++        copied.writers_in_flight.fetch_add(1, Ordering::AcqRel);
++        assert_eq!(reads(0, 4, None), named, "in flight, of other chunks");
++        let mut writes = Ranges::EMPTY;
++        writes.add(0..1);
++        copied.copy_in_use(std::iter::once(0..1), Some(&writes));
++        assert_eq!(reads(0, 4, None), any, "in flight");
++        copied.writers_in_flight.fetch_sub(1, Ordering::AcqRel);
++        assert_eq!(reads(0, 4, None), named, "complete");
++        Ok(())
++    }
++
++    #[test]
++    fn a_stream_reaches_the_elements_the_draw_fetches() {
++        let stream = |step| Stream {
++            stride: 32,
++            extent: 28,
++            step,
++        };
++        let drawn = |vertices, instances| Drawn {
++            vertices,
++            instances,
++        };
++        let bytes = |drawn: &Drawn<'_>, step| match drawn.reaches(stream(step), &(100..1000)) {
++            StreamReach::Bytes(bytes) => bytes,
++            StreamReach::Named => unreachable!(),
++        };
++        let run = |first, count| DrawnVertices::Run { first, count };
++        let of = |vertices| bytes(&drawn(vertices, 0..1), Step::Vertex);
++        assert_eq!(of(run(0, 3)), 100..100 + 2 * 32 + 28);
++        assert_eq!(of(run(4, 1)), 228..256);
++        assert_eq!(of(run(0, 100)), 100..1000);
++        assert_eq!(of(run(u64::MAX, u64::MAX)), 1000..1000);
++        assert!(of(run(4, 0)).is_empty());
++        assert_eq!(of(DrawnVertices::Any), 100..1000);
++        let of = |instances, rate| bytes(&drawn(run(0, 3), instances), Step::Instances(rate));
++        assert_eq!(of(0..1, 1), 100..128);
++        assert_eq!(of(2..5, 1), 164..100 + 4 * 32 + 28);
++        assert_eq!(of(2..5, 2), 164..100 + 3 * 32 + 28);
++        assert!(of(2..2, 1).is_empty());
++    }
++}
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied/slots.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied/slots.rs
+index 4d1dac5d5f19b0cefe40ab6a8b2ae34720c7cbd1..087d671fe020ec6d5e1176b5d22acd2aba0a0b39 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied/slots.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied/slots.rs
+@@ -8,14 +8,15 @@
+ use std::ops::Range;
+ use std::sync::Arc;
+ 
+-use metal2vulkan_runtime::BufferReach;
++use metal2vulkan_runtime::{self as rt, BufferReach};
+ 
+ use crate::core::num::{ToU64 as _, ToUsize as _};
+ use crate::core::platform::Handle as _;
+ 
+ use super::super::RtObj;
+ use super::super::buffer::RtBuffer;
+-use super::{CHUNK, Used};
++use super::drawn::{Drawn, DrawnVertices, Stream, StreamReach};
++use super::{CHUNK, NOTED_BYTES, Noted, Used};
+ 
+ /// The buffer slots of a stage.
+ const SLOTS: usize = 31;
+@@ -34,6 +35,11 @@ pub(in super::super) struct Reaches {
+     slots: [BufferReach; SLOTS],
+     /// The slots it reaches any byte through.
+     used: u32,
++    /// The layouts of the slots the fixed-function fetch alone reads, where a direct draw says
++    /// which of their bytes.
++    streams: [Option<Stream>; SLOTS],
++    /// The slots of `streams`.
++    streamed: u32,
+ }
+ 
+ impl Reaches {
+@@ -42,7 +48,25 @@ impl Reaches {
+         let used = (slots.iter().enumerate())
+             .filter(|(_, reach)| **reach != BufferReach::None)
+             .fold(0, |used, (slot, _)| used | bit(slot));
+-        Reaches { slots, used }
++        Reaches {
++            slots,
++            used,
++            streams: [None; SLOTS],
++            streamed: 0,
++        }
++    }
++
++    /// Of a vertex function whose attributes are fetched as `v` says.
++    pub(in super::super) fn fetching(mut self, v: &rt::VertexDescriptor) -> Reaches {
++        for (at, (reach, stream)) in self.slots.iter().zip(&mut self.streams).enumerate() {
++            if *reach == BufferReach::FromOffset
++                && let Ok(slot) = u32::try_from(at)
++            {
++                *stream = Stream::of(v, slot);
++                self.streamed |= stream.map_or(0, |_| bit(at));
++            }
++        }
++        self
+     }
+ }
+ 
+@@ -71,6 +95,30 @@ struct Slot {
+     noted: Range<u64>,
+ }
+ 
++impl Slot {
++    /// Notes `bytes` of the buffer for reading, of the kind `by`, where they are not noted yet.
++    fn read(&mut self, bytes: Range<u64>, by: Noted, used: &Used) {
++        if bytes.is_empty() {
++            return;
++        }
++        // Whole chunks of the copy, as its syncs compare them.
++        let (first, chunk) = (self.buffer.rt().offset(), CHUNK.to_u64());
++        let start = first.saturating_add(bytes.start) / chunk * chunk;
++        let end = (first.saturating_add(bytes.end))
++            .div_ceil(chunk)
++            .saturating_mul(chunk);
++        if self.noted.start <= start && end <= self.noted.end {
++            return;
++        }
++        NOTED_BYTES[by as usize].count_by(end - start);
++        used.buffer_ranges(&self.buffer, false, std::iter::once(bytes));
++        self.noted = match start <= self.noted.end && self.noted.start <= end {
++            true if !self.noted.is_empty() => start.min(self.noted.start)..end.max(self.noted.end),
++            _ => start..end,
++        };
++    }
++}
++
+ /// One stage's buffers over copies. Only a stage that binds one needs the table.
+ #[derive(Default)]
+ pub(in super::super) struct CopiedSlots {
+@@ -164,11 +212,13 @@ impl CopiedSlots {
+     }
+ 
+     /// Before a draw or a dispatch whose function reaches `reaches` and may write the slots of
+-    /// `writable`: notes the bytes it can read, and every byte of a buffer it can write.
++    /// `writable`: notes the bytes it can read, of a vertex buffer those `drawn`, a direct draw's,
++    /// fetches, and every byte of a buffer it can write.
+     pub(in super::super) fn reach(
+         &mut self,
+         reaches: Option<&Reaches>,
+         writable: u32,
++        drawn: Option<&Drawn<'_>>,
+         used: &Used,
+     ) {
+         if self.bound.is_none() {
+@@ -176,14 +226,18 @@ impl CopiedSlots {
+         }
+         self.write(writable, used);
+         if let Some(reaches) = reaches {
+-            self.read(reaches, used);
++            let streamed = drawn.map_or(0, |_| reaches.streamed);
++            self.read(reaches, streamed, used);
++            if let Some(drawn) = drawn.filter(|_| streamed != 0) {
++                self.fetch(reaches, drawn, used);
++            }
+         }
+     }
+ 
+-    /// Notes the bytes `reaches` names of each slot not yet noted.
+-    fn read(&mut self, reaches: &Reaches, used: &Used) {
++    /// Notes the bytes `reaches` names of each slot not yet noted, but those of `streamed`.
++    fn read(&mut self, reaches: &Reaches, streamed: u32, used: &Used) {
+         let Some(bound) = &mut self.bound else { return };
+-        let mut slots = self.unread & reaches.used;
++        let mut slots = self.unread & reaches.used & !streamed;
+         self.unread &= !slots;
+         while slots != 0 {
+             let at = slots.trailing_zeros().to_usize();
+@@ -192,27 +246,71 @@ impl CopiedSlots {
+             else {
+                 continue;
+             };
++            let by = match reach {
++                BufferReach::None | BufferReach::Bounded { .. } => Noted::Bounded,
++                BufferReach::FromOffset => Noted::FromOffset,
++                BufferReach::Whole => Noted::Whole,
++            };
+             let bytes = reached(reach, slot.offset, slot.buffer.byte_length());
+-            if bytes.is_empty() {
++            slot.read(bytes, by, used);
++        }
++    }
++
++    /// Notes the bytes `drawn` fetches of each slot `reaches` streams, at each draw: another's of
++    /// the same binding are others. Those of the vertices its indices name are noted at the commit
++    /// (`super::drawn`), where reading the indices costs less than it may spare.
++    fn fetch(&mut self, reaches: &Reaches, drawn: &Drawn<'_>, used: &Used) {
++        let Some(bound) = &mut self.bound else { return };
++        let mut named = 0;
++        let mut spared = 0_u64;
++        for (at, (slot, stream)) in bound.iter_mut().zip(&reaches.streams).enumerate() {
++            let (Some(slot), Some(stream)) = (slot, stream) else {
+                 continue;
+-            }
+-            // Whole chunks of the copy, as its syncs compare them.
+-            let (first, chunk) = (slot.buffer.rt().offset(), CHUNK.to_u64());
+-            let start = first.saturating_add(bytes.start) / chunk * chunk;
+-            let end = (first.saturating_add(bytes.end))
+-                .div_ceil(chunk)
+-                .saturating_mul(chunk);
+-            if slot.noted.start <= start && end <= slot.noted.end {
++            };
++            // The bind noted what a Managed buffer with a device copy reads.
++            if slot.buffer.pending().is_some() {
+                 continue;
+             }
+-            used.buffer_ranges(&slot.buffer, false, std::iter::once(bytes));
+-            slot.noted = match start <= slot.noted.end && slot.noted.start <= end {
+-                true if !slot.noted.is_empty() => {
+-                    start.min(slot.noted.start)..end.max(slot.noted.end)
++            let len = slot.buffer.byte_length();
++            let from = slot.offset.min(len)..len;
++            match drawn.reaches(*stream, &from) {
++                StreamReach::Bytes(bytes) => slot.read(bytes, Noted::Vertices, used),
++                StreamReach::Named => {
++                    let first = slot.buffer.rt().offset();
++                    if slot.noted.start > first.saturating_add(from.start)
++                        || slot.noted.end < first.saturating_add(from.end)
++                    {
++                        named |= bit(at);
++                        spared = spared.saturating_add(from.end - from.start);
++                    }
+                 }
+-                _ => start..end,
+-            };
++            }
++        }
++        let DrawnVertices::Named(indices) = drawn.vertices else {
++            return;
++        };
++        if named == 0 {
++            return;
++        }
++        let slots = bound.iter_mut().zip(&reaches.streams).enumerate();
++        let slots = slots.filter(|(at, _)| named & bit(*at) != 0);
++        // 2 bytes an index or 4: read once more than the sync of them does.
++        if spared <= indices.count.saturating_mul(4) {
++            for (_, (slot, _)) in slots {
++                if let Some(slot) = slot {
++                    let len = slot.buffer.byte_length();
++                    slot.read(slot.offset.min(len)..len, Noted::FromOffset, used);
++                }
++            }
++            return;
+         }
++        let streams = slots.filter_map(|(_, (slot, stream))| {
++            let (slot, stream) = (slot.as_ref()?, (*stream)?);
++            let (first, len) = (slot.buffer.rt().offset(), slot.buffer.byte_length());
++            let bytes = first.saturating_add(slot.offset.min(len))..first.saturating_add(len);
++            Some((slot.buffer.copied()?, bytes, stream))
++        });
++        used.0.lock().indexed.add(indices, streams);
+     }
+ 
+     /// Once a draw or a dispatch can write a binding, the command buffer keeps every byte of its
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 1ae781778d9ffa458fd7bae18aba8203da62d55e..27b1fa9dd7bc04d574c2dda6b5d055e1e412bcdf 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2556,9 +2556,10 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
+ /// of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
+ /// out before split framebuffer-fetch draws. `passes` is rt's [`rt::Metrics::passes`]: every
+ /// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
+-/// the counts by their periodic write (`write_changed_counts`, every minute) and by
++/// the counts by their periodic write (`write_changed_counts`, every minute), between them
++/// every [`PASS_LINE_EVERY`](crate::answer::PASS_LINE_EVERY), and by
+ /// `write_counts` (a reset, the process's exit, a host's ask); the first call only takes the
+-/// figures it compares the next with.
++/// figures it compares the next with, and one with no pass since writes none.
+ pub fn write_pass_line() {
+     let Some(m) = metrics() else {
+         return;
+@@ -2572,6 +2573,9 @@ pub fn write_pass_line() {
+         .zip(was.iter())
+         .map(|(a, b)| a.saturating_sub(*b))
+         .collect();
++    if d[0] == 0 {
++        return;
++    }
+     let mib = |b: u64| b as f64 / 1048576.0;
+     let line = format!(
+         "reims-vgpu: passes over {:.1} s: {} passes, {} restarts ({} skipped), {} in-pass barriers, {} in-place reads, {} shadow copies ({:.1} MiB), {} plane copies ({:.1} MiB), {} resolves, GPU {:.1} ms\n",
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 576b7c47ae327491179bc0afcd5476309795f14c..13768c8d09ac17fd53692c659e1a3e9c495ac8f8 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -165,6 +165,7 @@ use super::blit::{Stop, report};
+ use super::command::{Kept, OpenMark};
+ use super::compute::{declared, resource_usage, size, slots, small};
+ use super::copied::Used;
++use super::copied::drawn::{Drawn, DrawnVertices, Indices};
+ use super::copied::slots::{CopiedSlots, StageReaches};
+ use super::diag::{self, Bound, Point, Target, Use};
+ use super::fault::{EncoderKind, EncoderNames, Naming};
+@@ -234,14 +235,14 @@ impl CopiedBuffers {
+         self.fragment.another_pipeline();
+     }
+ 
+-    /// Before a draw of the pipeline set.
+-    fn draw(&mut self, used: &Used) {
++    /// Before a draw of the pipeline set, `drawn` where it is a direct one of primitives.
++    fn draw(&mut self, drawn: Option<&Drawn<'_>>, used: &Used) {
+         let [vertex, fragment] = match &self.reaches {
+             Some(reaches) => reaches.each_ref().map(Some),
+             None => [None; 2],
+         };
+-        self.vertex.reach(vertex, self.writable.vertex, used);
+-        self.fragment.reach(fragment, self.writable.fragment, used);
++        self.vertex.reach(vertex, self.writable.vertex, drawn, used);
++        (self.fragment).reach(fragment, self.writable.fragment, None, used);
+         self.object.write(self.writable.object, used);
+         self.mesh.write(self.writable.mesh, used);
+     }
+@@ -1362,7 +1363,7 @@ fn note_copies(buffers: &mut CopiedBuffers, used: &Used, cmd: &RenderCmd<'_, RtP
+         return;
+     }
+     if draws(cmd) {
+-        buffers.draw(used);
++        buffers.draw(direct(cmd).as_ref(), used);
+     } else if matches!(
+         cmd,
+         RenderCmd::ExecuteCommandsInBuffer { .. } | RenderCmd::ExecuteCommandsIndirect { .. }
+@@ -1579,7 +1580,8 @@ impl RtObj<RtRenderEncoder> {
+                     binding = bound.is_err();
+                     bound.and_then(|()| {
+                         if has_copies {
+-                            copied_buffers.draw(used);
++                            let drawn = drawn(primitive_type, vertices, Instances::One);
++                            copied_buffers.draw(Some(&drawn), used);
+                             index_read(vertices, used);
+                         }
+                         set(*pipeline)?;
+@@ -1592,7 +1594,8 @@ impl RtObj<RtRenderEncoder> {
+                     instances,
+                 } => {
+                     if has_copies {
+-                        copied_buffers.draw(used);
++                        let drawn = drawn(primitive_type, vertices, instances);
++                        copied_buffers.draw(Some(&drawn), used);
+                         index_read(vertices, used);
+                     }
+                     set(*pipeline).and_then(|()| draw(encoder, primitive_type, vertices, instances))
+@@ -1684,6 +1687,147 @@ impl RtObj<RtRenderEncoder> {
+     }
+ }
+ 
++/// What a direct draw of `vertices` and `instances` fetches of its vertex buffers
++/// ([`CopiedSlots::reach`]).
++fn drawn(
++    primitive_type: u64,
++    vertices: Vertices<'_, RtPlatform>,
++    instances: Instances,
++) -> Drawn<'_> {
++    let (instances, base_vertex) = match instances {
++        Instances::One => (0..1, 0),
++        Instances::Count(count) => (0..count, 0),
++        Instances::Based {
++            count,
++            base_vertex,
++            base_instance,
++        } => (
++            base_instance..base_instance.saturating_add(count),
++            base_vertex,
++        ),
++    };
++    let vertices = match vertices {
++        Vertices::Run { start, count } => DrawnVertices::Run {
++            first: start,
++            count,
++        },
++        Vertices::Indexed {
++            count,
++            index_type,
++            buffer,
++            offset,
++        } => match buffer.copied().filter(|_| buffer.pending().is_none()) {
++            Some(copied) => DrawnVertices::Named(Indices {
++                copied,
++                at: buffer.rt().offset().saturating_add(offset),
++                count,
++                // As `index_bytes`.
++                wide: index_type != 0,
++                // `MTLPrimitiveTypeLineStrip` and `MTLPrimitiveTypeTriangleStrip`.
++                strips: matches!(primitive_type, 2 | 4),
++                base_vertex,
++            }),
++            None => DrawnVertices::Any,
++        },
++    };
++    Drawn {
++        vertices,
++        instances,
++    }
++}
++
++/// [`drawn`] of `cmd`, where it is a direct draw of primitives.
++fn direct<'a>(cmd: &RenderCmd<'a, RtPlatform>) -> Option<Drawn<'a>> {
++    let run = |&start: &u64, &count: &u64| Vertices::Run { start, count };
++    let indexed = |&count: &u64, &index_type: &u64, buffer: &&'a RtObj<RtBuffer>, &offset: &u64| {
++        Vertices::Indexed {
++            count,
++            index_type,
++            buffer: *buffer,
++            offset,
++        }
++    };
++    let (&primitive_type, vertices, instances) = match cmd {
++        RenderCmd::DrawPrimitives {
++            primitive_type,
++            vertex_start,
++            vertex_count,
++        } => (
++            primitive_type,
++            run(vertex_start, vertex_count),
++            Instances::One,
++        ),
++        RenderCmd::DrawPrimitivesInstances {
++            primitive_type,
++            vertex_start,
++            vertex_count,
++            instance_count,
++        } => (
++            primitive_type,
++            run(vertex_start, vertex_count),
++            Instances::Count(*instance_count),
++        ),
++        RenderCmd::DrawPrimitivesBase {
++            primitive_type,
++            vertex_start,
++            vertex_count,
++            instance_count,
++            base_instance,
++        } => (
++            primitive_type,
++            run(vertex_start, vertex_count),
++            Instances::Based {
++                count: *instance_count,
++                base_vertex: 0,
++                base_instance: *base_instance,
++            },
++        ),
++        RenderCmd::DrawIndexedPrimitives {
++            primitive_type,
++            index_count,
++            index_type,
++            index_buffer,
++            index_buffer_offset,
++        } => (
++            primitive_type,
++            indexed(index_count, index_type, index_buffer, index_buffer_offset),
++            Instances::One,
++        ),
++        RenderCmd::DrawIndexedPrimitivesInstances {
++            primitive_type,
++            index_count,
++            index_type,
++            index_buffer,
++            index_buffer_offset,
++            instance_count,
++        } => (
++            primitive_type,
++            indexed(index_count, index_type, index_buffer, index_buffer_offset),
++            Instances::Count(*instance_count),
++        ),
++        RenderCmd::DrawIndexedPrimitivesBase {
++            primitive_type,
++            index_count,
++            index_type,
++            index_buffer,
++            index_buffer_offset,
++            instance_count,
++            base_vertex,
++            base_instance,
++        } => (
++            primitive_type,
++            indexed(index_count, index_type, index_buffer, index_buffer_offset),
++            Instances::Based {
++                count: *instance_count,
++                base_vertex: *base_vertex,
++                base_instance: *base_instance,
++            },
++        ),
++        _ => return None,
++    };
++    Some(drawn(primitive_type, vertices, instances))
++}
++
+ /// The index buffer a draw of `vertices` reads, noted among the copies its command buffer `used`.
+ fn index_read(vertices: Vertices<'_, RtPlatform>, used: &Used) {
+     if let Vertices::Indexed {
+@@ -3300,7 +3444,51 @@ mod tests {
+             fragment(at(from + 1, 0)),
+             indexed,
+         ];
+-        assert_eq!(drawn(cmds, &[]), 1 + 4);
++        assert_eq!(drawn(cmds, &[]), 1 + 2, "the vertices the indices name");
++
++        // Vertices far into the buffer, by a base vertex, by a start and by the indices, which the
++        // CPU writes after the draw is encoded: the ones past the binding's offset are not
++        // compared.
++        let far = 2 * CHUNK / 12;
++        let first = far * 12;
++        write(at(16, 0) + first.to_u64(), &vertices(&[green]));
++        write(at(16, 0), &vertices(&[[255, 0, 0, 255]]));
++        let based = |base_vertex| RenderCmd::DrawIndexedPrimitivesBase {
++            primitive_type: TRIANGLE,
++            index_count: 3,
++            index_type: 0,
++            index_buffer: &ring,
++            index_buffer_offset: at(1, 128),
++            instance_count: 1,
++            base_vertex,
++            base_instance: 0,
++        };
++        let far_run = RunCmd::Draw {
++            primitive_type: TRIANGLE,
++            vertices: Vertices::Run {
++                start: far.to_u64(),
++                count: 3,
++            },
++            instances: Instances::One,
++        };
++        let spans = |first: usize| (first + 36).div_ceil(CHUNK) - first / CHUNK;
++        let compared = (1 + 1 + spans(first)).to_u64();
++        let binds = || vec![set(&fetched), vertex(at(16, 0)), fragment(at(from + 1, 0))];
++        let mut cmds = binds();
++        cmds.push(based(far as i64));
++        assert_eq!(drawn(cmds, &[]), compared, "a base vertex");
++        assert_eq!(drawn(binds(), &[far_run]), compared - 1, "a start");
++        let index = |n: usize| (far + n) as u16;
++        let named = [index(0), index(1), index(2)].map(u16::to_le_bytes);
++        write(at(1, 128), &named.concat());
++        let mut cmds = binds();
++        cmds.push(based(0));
++        assert_eq!(drawn(cmds, &[]), compared, "the indices");
++        // Two draws of one binding, each its own vertices.
++        write(at(16, 0), &vertices(&[green]));
++        let mut cmds = binds();
++        cmds.extend([draw(), based(0)]);
++        assert_eq!(drawn(cmds, &[]), compared + 1, "both draws'");
+ 
+         // A binding no draw's pipeline uses is compared by none; another pipeline's draw, with no
+         // bind between, reaches it.
+@@ -3323,7 +3511,7 @@ mod tests {
+             set(&fetched),
+             draw(),
+         ];
+-        assert_eq!(drawn(cmds, &[]), 2 + 4);
++        assert_eq!(drawn(cmds, &[]), 2 + 1);
+         Ok(())
+     }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 208bf1dd79ad0d510c4d8fb04a4958f09c4f845e..4e13d185779ab9af8562f68f74835c819d441e94 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -131,6 +131,8 @@ pub struct RtRenderPipeline {
+     /// What its vertex and fragment functions reach through their buffer slots, from the first
+     /// encoder that asks ([`RtRenderPipeline::buffer_reaches`]).
+     reaches: OnceLock<StageReaches<2>>,
++    /// How its vertex function's attributes are fetched, for those.
++    fetch: Option<rt::VertexDescriptor>,
+ }
+ 
+ /// A render pipeline state's rasterization fields as its descriptor set them, for the first line
+@@ -301,7 +303,14 @@ impl RtRenderPipeline {
+     /// The bytes a direct draw of it may read or write through each buffer slot of its vertex and
+     /// of its fragment function (rt's `buffer_reaches`).
+     pub(super) fn buffer_reaches(&self) -> StageReaches<2> {
+-        let make = || Arc::new(self.rt.buffer_reaches().map(Reaches::new));
++        let make = || {
++            let [vertex, fragment] = self.rt.buffer_reaches().map(Reaches::new);
++            let vertex = match &self.fetch {
++                Some(fetch) => vertex.fetching(fetch),
++                None => vertex,
++            };
++            Arc::new([vertex, fragment])
++        };
+         Arc::clone(self.reaches.get_or_init(make))
+     }
+ 
+@@ -691,6 +700,7 @@ fn make(
+             ("vertex", Some(&descriptor.vertex)),
+             ("fragment", descriptor.fragment.as_ref()),
+         ]),
++        fetch: descriptor.vertex_descriptor.clone(),
+     };
+     state(WITH_DESCRIPTOR, taking, made, shape)
+ }
+@@ -717,6 +727,7 @@ fn make_mesh(
+             ("mesh", Some(&descriptor.mesh)),
+             ("fragment", descriptor.fragment.as_ref()),
+         ]),
++        fetch: None,
+     };
+     state(WITH_MESH_DESCRIPTOR, taking, made, shape)
+ }
+@@ -746,6 +757,7 @@ struct Shape {
+     raster: Raster,
+     formats: Formats,
+     functions: Named,
++    fetch: Option<rt::VertexDescriptor>,
+ }
+ 
+ /// The state of rt's answer `made` of the creator `sel`, with the indices `taking` took and what
+@@ -778,6 +790,7 @@ fn state(
+         formats: shape.formats,
+         functions: shape.functions,
+         reaches: OnceLock::new(),
++        fetch: shape.fetch,
+     }))
+ }
+ 
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 1c7cb0fca3ceab08165f150191574e92b53d608e..3e3b2e4253ee68d80791a0c1bf37b84b566fbf46 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1002,16 +1002,25 @@ impl Drop for CountsRewrite {
+ }
+ 
+ /// The counts' rewrite thread ([`CountsRewrite`]): a write of the counts that changed every
+-/// [`reims_vgpu_vulkan::answer::COUNTS_REWRITE`] until the last hold's drop stops it.
++/// [`reims_vgpu_vulkan::answer::COUNTS_REWRITE`], and between them one of what the passes cost
++/// every [`reims_vgpu_vulkan::answer::PASS_LINE_EVERY`], until the last hold's drop stops it.
+ fn rewrite_counts(stop: &RewriteStop) {
++    use reims_vgpu_vulkan::answer::{COUNTS_REWRITE, PASS_LINE_EVERY};
+     let mut state = stop.state.lock();
++    let mut since = std::time::Duration::ZERO;
+     while !state.stop {
+-        let waited = stop
+-            .changed
+-            .wait_for(&mut state, reims_vgpu_vulkan::answer::COUNTS_REWRITE);
++        let waited = stop.changed.wait_for(&mut state, PASS_LINE_EVERY);
+         if waited.timed_out() && !state.stop {
++            since += PASS_LINE_EVERY;
++            let counts = since >= COUNTS_REWRITE;
++            if counts {
++                since = std::time::Duration::ZERO;
++            }
+             reims_vgpu_vulkan::core::sync::MutexGuard::unlocked(&mut state, || {
+-                entry::run(|_| reims_vgpu_vulkan::answer::write_changed_counts());
++                entry::run(|_| match counts {
++                    true => reims_vgpu_vulkan::answer::write_changed_counts(),
++                    false => reims_vgpu_vulkan::answer::write_passes(),
++                });
+             });
+         }
+     }
