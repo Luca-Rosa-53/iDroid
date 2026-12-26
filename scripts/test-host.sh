@@ -27,6 +27,7 @@ PREBUILT_TESTS="
   displayreleasetest
   gpuperftest
   heatlogtest
+  slowlogtest
   iokittest
   isacompattest
   keventdeletetest
@@ -122,6 +123,7 @@ HOST_TESTS="
   vulkanshimtest
   gpuperftest
   heatlogtest
+  slowlogtest
   memwarmtest
   readaheadtest
   cputopotest
@@ -321,6 +323,7 @@ if [ -x "$CXX" ]; then
     tests/host/vulkanshimtest.c -o build/host/vulkanshimtest
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test heatlogtest    tests/host/heatlogtest.cpp -ldl
+  link_test slowlogtest    tests/host/slowlogtest.cpp -ldl
   link_test memwarmtest    tests/host/memwarmtest.cpp
   link_test readaheadtest  tests/host/readaheadtest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp

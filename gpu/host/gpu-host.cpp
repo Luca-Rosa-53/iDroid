@@ -107,6 +107,7 @@
 #include "gpu_perf.hpp"
 #include "heat_log.hpp"
 #include "peer_watch.hpp"
+#include "slow_log.hpp"
 #include "surface_writes.hpp"
 #include "queue_waiters.hpp"
 
@@ -239,6 +240,7 @@ bool g_trace = false;  // --trace: a line for each command buffer the GPU comple
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_trace_pipelines = false;  // Correlate device-loss records even when a command buffer never completes.
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+SlowLog g_slow;  // what the slow seconds were spent on (slow_log.hpp)
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 bool g_guest_work_hint = true;  // account for app work before the host's display copy
 
@@ -1593,6 +1595,7 @@ class Host {
     if (tid <= 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return kIOReturnBadArgument;
     snprintf(task, sizeof task, "/proc/%d/task/%d", cred.pid, tid);
     if (access(task, F_OK) != 0) return kIOReturnBadArgument;
+    if (!compositor) g_slow.app(cred.pid);
     if (g_frame_hint) frame_hint_.add_guest(tid, compositor, launch);
     return kIOReturnSuccess;
   }
@@ -4562,7 +4565,8 @@ int main(int argc, char** argv) {
   start_binder_pool();
   HeatLog::start(say);
   static Host host;
-  static DisplayOut display(say);
+  static DisplayOut display(say, &g_slow);
+  g_slow.start(say);
   host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;

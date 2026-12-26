@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -712,7 +713,18 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 8:   // PROC_INFO_CALL_DIRTYCONTROL
       return proc::dirty_control(pid, flavor, static_cast<uint32_t>(a[3]));
-    case 5:   // SETCONTROL
+    case 5: {  // PROC_INFO_CALL_SETCONTROL
+      // PROC_SELFSET_THREADNAME, pthread_setname_np's: the calling thread's name, of up to 63
+      // bytes (XNU's MAXTHREADNAMESIZE with its NUL). It becomes the host thread's, which holds 15,
+      // for thread_info here and for the host's own logs (gpu/host/slow_log.hpp). The first
+      // thread's stays: on the host that is the process's name.
+      if (flavor != 2) return Sys::ok();
+      char name[64] = {};
+      if (cap >= sizeof name) return Sys::fail(d::ENAMETOOLONG_);
+      if (cap && !idroid::trap::copy_in(name, buf, cap)) return Sys::fail(d::EFAULT_);
+      if (gettid() != getpid()) prctl(PR_SET_NAME, name, 0, 0, 0);
+      return Sys::ok();
+    }
     case 0xe: // UDATA_INFO
       return Sys::ok();
     case 0xf:  // PROC_INFO_CALL_SET_DYLD_IMAGES (XNU bsd/kern/proc_info.c)

@@ -46,12 +46,14 @@
 #include "display_pace.hpp"
 #include "display_socket.hpp"
 #include "gpu_link.h"
+#include "slow_log.hpp"
 #include "swap_images.hpp"
 
 class DisplayOut {
  public:
   // `say` writes a line of the host's log.
-  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+  // Each frame sent to the app is told to `slow`, where there is one.
+  explicit DisplayOut(void (*say)(const char* fmt, ...), SlowLog* slow = nullptr) : say_(say), slow_(slow) {}
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
@@ -451,6 +453,7 @@ class DisplayOut {
       shown_locked({swap, 0, 0});
     }
     ++frames_;
+    if (slow_) slow_->frame();
     const double t = now();
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
@@ -714,6 +717,7 @@ class DisplayOut {
   FrameSwaps frame_swaps_;  // the frames the app is to tell of, and their swaps
   std::deque<Shown> shown_;
   std::condition_variable shown_changed_;
+  SlowLog* const slow_;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
   int panvk_polling_ = 0;

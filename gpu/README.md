@@ -601,6 +601,10 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
 - `ikernel --log frames`: besides the swaps, each process's `gpu calls:` line gives the
   time spent in calls, the slowest selector and the count returning an error. Match the
   host PID to the client in gpu-host's log. Completion waits (0x107) are excluded.
+- `the slow second:` lines in `gpu-host.log`: written without any option for a second with
+  clearly fewer frames than usual, with what the app's and the host's busiest threads ran
+  and waited for a CPU, and their major faults. `the usual second:`, once a minute, is the
+  same line to compare with (`gpu/host/slow_log.hpp`).
 - `tests/guest/metaltri.m` also builds and runs on a Mac against the Mac's Metal: what a
   test expects is worth checking there before the transport is blamed.
 
