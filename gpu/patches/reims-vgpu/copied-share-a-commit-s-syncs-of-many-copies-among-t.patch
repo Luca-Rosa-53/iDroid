@@ -1,0 +1,587 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 03:41:09 +0000
+Subject: [PATCH] copied: share a commit's syncs of many copies among threads
+
+Where the driver imports no host memory, each buffer or heap over guest
+pages is a copy, and a commit compares every chunk its uses reach before
+the GPU may read it, on the committing thread alone. A game with a few
+hundred MiB of heaps has that thread do little else: on a Galaxy S24
+Ultra (Adreno 750, Qualcomm's driver, 389 of 389 imports copied) one read
+150 to 250 GB a minute and spent 22 to 30 s of each on it, about 14 to
+18 ms a frame at 24 to 28 frames/s.
+
+A commit whose uses reach 1 MiB or more in two copies or more now shares
+them, the longest first, with up to two kept threads. A copy is one
+thread's whole, under its own lock, so what a sync reads, writes and
+announces is as before, and the commit goes on once all are done. A
+commit that finds the threads taken does its syncs alone, as before.
+rt-copied-shared-commits counts the commits shared, and
+rt-copied-sync-cpu-ns against rt-copied-writable-sync-ns says what the
+sharing saved. The threads' name starts as the page-copy pool's does, so
+the host places them with it.
+
+Compares of 4 MiB blocks, 4-CPU x86_64 Linux, one worker: 16 MiB a commit
+3.7 ms -> 2.1 ms, 32 MiB 7.3 ms -> 4.1 ms. Not yet measured on a phone.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ .../src/rt_platform/copied.rs                 | 183 ++++++++---
+ .../src/rt_platform/copied/pool.rs            | 294 ++++++++++++++++++
+ 2 files changed, 438 insertions(+), 39 deletions(-)
+ create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/copied/pool.rs
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef716217c27 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -207,6 +207,11 @@
+ //!   on is read again, as work still in flight may write the copy meanwhile (`first_diff_words`,
+ //!   `Copied::merge_back`). Only a chunk that differs is compared a word and then a byte at a
+ //!   time, and stored byte by byte where not all of a word's bytes change.
++//! - **Shared among threads** ([`pool`]): the syncs of a commit whose uses reach
++//!   [`SHARED_BYTES`] or more in two copies or more run on the committing thread and a few kept
++//!   for it, a copy's on one thread whole, under its own lock, so each does what it does alone;
++//!   the commit goes on once all are done. Counted ([`SHARED_COMMITS_CODE`]). The nanoseconds by
++//!   kind ([`NS_CODES`]) are then the threads' together, and [`SYNC_NS_CODE`]'s the commit's wait.
+ //! - **Writes dropped** where the copy is of pages whose GPU writes Metal drops ([`Kind::Drops`]:
+ //!   pages their process maps read-only, `super::buffer`'s docs, "Read-only memory"): nothing is
+ //!   ever written into the pages, and the copy has no base. A commit whose uses can write the copy
+@@ -276,6 +281,8 @@ use super::RtPlatform;
+ use super::buffer::RtBuffer;
+ use super::heap::RtHeap;
+ 
++mod pool;
++
+ /// The code whose count is the bytes the CPU changed in copied pages whose GPU writes reach them
+ /// that commits wrote into their copies ([`copy_in`]).
+ pub const IN_BYTES_CODE: &str = "rt-copied-in-bytes";
+@@ -414,10 +421,15 @@ pub const DECLARATIONS_CODE: &str = "rt-copied-escaped-declarations";
+ /// [`DECLARATIONS_CODE`]'s count is a sum over.
+ pub const DECLARING_COMMITS_CODE: &str = "rt-copied-escaped-declaring-commits";
+ 
++/// The code whose count is the commits whose syncs several threads shared (the module's docs,
++/// "Shared among threads"; no degradation).
++pub const SHARED_COMMITS_CODE: &str = "rt-copied-shared-commits";
++
+ /// The counters of the codes the commits and the completions count at each sync, with no lock
+ /// (`crate::answer::Counter`): [`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`],
+ /// [`WHY_COMMITS_CODES`], [`WHY_BYTES_CODES`], [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`],
+-/// [`SYNC_NS_CODE`], [`MERGE_NS_CODE`], [`DECLARATIONS_CODE`] and [`DECLARING_COMMITS_CODE`].
++/// [`SYNC_NS_CODE`], [`MERGE_NS_CODE`], [`DECLARATIONS_CODE`], [`DECLARING_COMMITS_CODE`] and
++/// [`SHARED_COMMITS_CODE`].
+ static COMMITS: [Counter; KINDS] = Counter::each(COMMITS_CODES);
+ static BYTES: [Counter; KINDS] = Counter::each(BYTES_CODES);
+ static NS: [Counter; KINDS] = Counter::each(NS_CODES);
+@@ -429,6 +441,12 @@ static SYNC_NS: Counter = Counter::new(SYNC_NS_CODE);
+ static MERGE_NS: Counter = Counter::new(MERGE_NS_CODE);
+ static DECLARATIONS: Counter = Counter::new(DECLARATIONS_CODE);
+ static DECLARING_COMMITS: Counter = Counter::new(DECLARING_COMMITS_CODE);
++static SHARED_COMMITS: Counter = Counter::new(SHARED_COMMITS_CODE);
++
++/// The fewest bytes a commit's uses reach for several threads to share its syncs (the module's
++/// docs, "Shared among threads"): under them the compare takes one thread about as long as the
++/// others take to wake.
++const SHARED_BYTES: usize = 1 << 20;
+ 
+ /// The bytes a sync compares at a time.
+ pub(super) const CHUNK: usize = 4096;
+@@ -929,6 +947,12 @@ impl CopyUse {
+     fn is_written(&self) -> bool {
+         self.writes_live && !self.writes.is_empty()
+     }
++
++    /// The bytes of the chunks it reaches.
++    fn reached(&self) -> usize {
++        let chunks = self.reads.chunks(&self.writes, self.copied.len);
++        chunks.map(|run| run.len() * CHUNK).sum()
++    }
+ }
+ 
+ /// The most disjoint runs of chunks a command buffer keeps for each of a copy's reads
+@@ -1559,6 +1583,7 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+     let clock = crate::os::OsClock::new();
+     let began = clock.now_mono();
+     let mut tally = Tally::default();
++    let mut uses = Vec::with_capacity(copies.len());
+     for u in copies {
+         if matches!(u.copied.kind, Kind::Unchanging { .. }) {
+             tally.kinds[kind_at(u.copied.kind)].0 = true;
+@@ -1568,51 +1593,66 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+         if u.reads.is_empty() && u.writes.is_empty() {
+             continue;
+         }
++        uses.push((u.reached(), u));
++    }
++    let reached = uses
++        .iter()
++        .fold(0_usize, |all, (bytes, _)| all.saturating_add(*bytes));
++    let tally = Mutex::new(tally);
++    let sync = |u: &CopyUse| {
+         let at = clock.now_mono();
+-        // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
+-        // would see those bytes as CPU writes made during the submission.
+-        let writes = u.is_written().then_some(&u.writes);
+-        let copied_in = if u.copied.kind == Kind::Merges {
+-            if let Some(part) = part_synced {
+-                if u.is_written() || u.had_named {
+-                    part.remove(&u.copied);
+-                    u.copied
+-                        .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
+-                } else if let Some(already) = part.lookup(&u.copied) {
+-                    let missing =
+-                        subtract_chunks(u.reads.chunks(&u.writes, u.copied.len), &already);
+-                    if missing.is_empty() {
+-                        (0, 0)
+-                    } else {
+-                        let res = u.copied.copy_in_use(missing.into_iter(), None);
+-                        if record {
+-                            part.record(&u.copied, &u.reads, &u.writes);
+-                        }
+-                        res
+-                    }
+-                } else {
+-                    let res = u
+-                        .copied
+-                        .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), None);
+-                    if record {
+-                        part.record(&u.copied, &u.reads, &u.writes);
+-                    }
+-                    res
+-                }
+-            } else {
+-                u.copied
+-                    .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
++        let copied_in = sync_use(u, part_synced, record);
++        tally.lock().note(&u.copied, copied_in, (&clock, at));
++    };
++    let shared = uses.len() > 1 && reached >= SHARED_BYTES && {
++        // The longest first, so that no thread is left with one as the others end.
++        uses.sort_by_key(|&(bytes, _)| std::cmp::Reverse(bytes));
++        pool::Pool::global().run(uses.len(), &|n| {
++            if let Some((_, u)) = uses.get(n) {
++                sync(u);
+             }
+-        } else {
+-            u.copied
+-                .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
+-        };
+-        tally.note(&u.copied, copied_in, (&clock, at));
++        })
++    };
++    if shared {
++        SHARED_COMMITS.count();
++    } else {
++        uses.iter().for_each(|(_, u)| sync(u));
+     }
++    let tally = tally.into_inner();
+     tally.count(commit);
+     synced(&IN_BYTES, tally.written, &clock, began);
+ }
+ 
++/// The copy in of one use of a copy ([`sync_in_part`]): the bytes written and the bytes gone
++/// through.
++fn sync_use(u: &CopyUse, part_synced: Option<&PartSynced>, record: bool) -> (u64, u64) {
++    // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
++    // would see those bytes as CPU writes made during the submission.
++    let writes = u.is_written().then_some(&u.writes);
++    let all = || u.reads.chunks(&u.writes, u.copied.len);
++    let Some(part) = part_synced.filter(|_| u.copied.kind == Kind::Merges) else {
++        return u.copied.copy_in_use(all(), writes);
++    };
++    if u.is_written() || u.had_named {
++        part.remove(&u.copied);
++        return u.copied.copy_in_use(all(), writes);
++    }
++    let copied_in = match part.lookup(&u.copied) {
++        Some(already) => {
++            let missing = subtract_chunks(all(), &already);
++            if missing.is_empty() {
++                return (0, 0);
++            }
++            u.copied.copy_in_use(missing.into_iter(), None)
++        }
++        None => u.copied.copy_in_use(all(), None),
++    };
++    if record {
++        part.record(&u.copied, &u.reads, &u.writes);
++    }
++    copied_in
++}
++
+ /// Before rt writes `texture`'s bytes on the CPU outside any command buffer (`replaceRegion:`),
+ /// where it lies over a copy: the chunks it lies over are synced as a commit's use that can
+ /// write them syncs them, so each has its base, and the bytes written stay in the copy until a
+@@ -3321,6 +3361,71 @@ mod tests {
+         Ok(())
+     }
+ 
++    /// A commit whose uses reach [`SHARED_BYTES`] and more in several copies leaves each copy, its
++    /// base and what the part noted as one thread's syncs of each alone do, over the CPU's writes,
++    /// the GPU's and their merges, and is counted as shared where the workers were free.
++    #[test]
++    fn a_commit_s_shared_syncs_are_each_copy_s_own() -> Result<(), &'static str> {
++        const COPIES: usize = 7;
++        let lens: [usize; COPIES] = std::array::from_fn(|n| (n + 1) * 64 * CHUNK);
++        let mut sides = Vec::new();
++        for _ in 0..2 {
++            let mut side = Vec::new();
++            for len in lens {
++                let home = vec![0_u64; len / 8].leak().as_mut_ptr().cast::<u8>();
++                let home = NonNull::new(home).ok_or("pages")?;
++                // SAFETY: the pages are never freed.
++                let copied = unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?;
++                side.push(Arc::new(copied));
++            }
++            sides.push(side);
++        }
++        let before = counted(SHARED_COMMITS_CODE);
++        for round in 0..40_usize {
++            let part = PartSynced::default();
++            let uses: Vec<Vec<CopyUse>> = (sides.iter())
++                .map(|side| {
++                    let used = Used::default();
++                    for (n, copied) in side.iter().enumerate() {
++                        used.add(Some(copied), (n + round) % 3 == 0);
++                        // SAFETY: inside the pages, which no other thread touches here.
++                        unsafe {
++                            let at = (round * 5077 + n * 911) % (copied.len - 8);
++                            copied.home.as_ptr().add(at).write_bytes(round as u8 + 1, 8);
++                        }
++                    }
++                    used.take()
++                })
++                .collect();
++            copy_in_part(&uses[0], &part, true);
++            for u in &uses[1] {
++                copy_in(std::slice::from_ref(u));
++            }
++            for u in &uses[0] {
++                assert_eq!(part.lookup(&u.copied).is_some(), !u.is_written());
++            }
++            for (side, uses) in sides.iter().zip(&uses) {
++                for u in uses.iter().filter(|u| u.is_written()) {
++                    let at = (round * 3331) % (u.copied.len - 4);
++                    // SAFETY: inside the copy, which no other thread touches here.
++                    unsafe { u.copied.copy.as_ptr().add(at).write_bytes(0xc0, 4) };
++                }
++                merge_back(uses, false);
++                assert_eq!(side.len(), COPIES);
++            }
++            for (shared, alone) in sides[0].iter().zip(&sides[1]) {
++                let len = shared.len;
++                assert!(bytes(shared.home, len) == bytes(alone.home, len), "pages");
++                assert!(bytes(shared.copy, len) == bytes(alone.copy, len), "copies");
++                assert_eq!(shared.base_bytes(), alone.base_bytes());
++            }
++        }
++        if std::thread::available_parallelism().map_or(1, usize::from) > 3 {
++            assert!(counted(SHARED_COMMITS_CODE) > before);
++        }
++        Ok(())
++    }
++
+     /// A copy whose writes are dropped keeps no base and never writes its pages: a commit whose
+     /// use can write it writes the whole of the pages into it, which puts back every byte the GPU
+     /// changed, a byte both sides changed among them, and takes the CPU's, and so does the next
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied/pool.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied/pool.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..824826eead6ebb0398236fac4857a01c44d80f21
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied/pool.rs
+@@ -0,0 +1,294 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! The worker threads that share a commit's syncs of many copies (`super`'s docs, "Shared among
++//! threads"), `reims-vgpu.page-sync.N`: spawned once, at the first commit that shares its syncs,
++//! and kept, each asleep until the next. One commit uses them at a time: one that finds them
++//! taken, or none spawned, does its work alone, so no commit ever waits for another's.
++
++use std::panic::resume_unwind;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use crate::core::sync::{Condvar, Mutex};
++
++/// The most threads beside the caller's that take part: the reads are bounded by the memory's
++/// bandwidth past a few cores, and the guest's own threads want the others.
++const MOST_WORKERS: usize = 2;
++
++/// The CPUs the first caller may run on (a phone's fast ones, where the host keeps its frame
++/// threads there) for each worker: none on fewer than three.
++const CPUS_A_WORKER: usize = 3;
++
++/// The work a caller shares: called with each index once, by whichever thread takes it.
++type Work<'a> = dyn Fn(usize) + Sync + 'a;
++
++/// One call of [`Pool::run`], as its workers see it.
++#[derive(Clone, Copy)]
++struct Job {
++    /// The caller's work, whose lifetime [`Pool::run`] stands for.
++    work: *const Work<'static>,
++    /// The next index no thread took, the caller's.
++    next: *const AtomicUsize,
++    /// One past the last index.
++    count: usize,
++}
++
++// SAFETY: both pointers are to what the caller of `Pool::run` holds, which does not return, nor
++// unwind, until every worker that took the job is done with it; the work is `Sync`.
++unsafe impl Send for Job {}
++
++/// What the workers wait on.
++struct State {
++    /// The job, while workers are to take it.
++    job: Option<Job>,
++    /// How many workers may still take it.
++    to_claim: usize,
++    /// How many were asked to and are not done with it.
++    remaining: usize,
++    /// Whether the work panicked on one, which [`Pool::run`] then goes on with.
++    panicked: bool,
++}
++
++/// The workers and what they share.
++pub(super) struct Pool {
++    /// Held by the one caller whose job they do.
++    taken: Mutex<()>,
++    state: Mutex<State>,
++    wake: Condvar,
++    done: Condvar,
++    /// How many live: those spawned, less those whose thread a panic of the work ended.
++    workers: AtomicUsize,
++}
++
++impl Pool {
++    /// A pool with no worker yet.
++    const fn new() -> Pool {
++        Pool {
++            taken: Mutex::new(()),
++            state: Mutex::new(State {
++                job: None,
++                to_claim: 0,
++                remaining: 0,
++                panicked: false,
++            }),
++            wake: Condvar::new(),
++            done: Condvar::new(),
++            workers: AtomicUsize::new(0),
++        }
++    }
++
++    /// The process's, its workers spawned at the first call.
++    pub(super) fn global() -> &'static Pool {
++        static POOL: Pool = Pool::new();
++        static SPAWNED: OnceLock<()> = OnceLock::new();
++        SPAWNED.get_or_init(|| {
++            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
++            POOL.spawn((cpus / CPUS_A_WORKER).min(MOST_WORKERS));
++        });
++        &POOL
++    }
++
++    /// Spawns `count` workers of `self`; one the system refuses is done without.
++    fn spawn(&'static self, count: usize) {
++        for n in 0..count {
++            let spawned = std::thread::Builder::new()
++                .name(format!("reims-vgpu.page-sync.{n}"))
++                .spawn(move || self.work());
++            if spawned.is_ok() {
++                self.workers.fetch_add(1, Ordering::Release);
++            }
++        }
++    }
++
++    /// Calls `work` once with each index below `count`, on this thread and the workers', and
++    /// returns once every call has; `false`, having called nothing, where the workers are another
++    /// caller's or there are none. A panic of `work` goes on in this thread, once no other runs it.
++    pub(super) fn run(&self, count: usize, work: &Work<'_>) -> bool {
++        let workers = self.workers.load(Ordering::Acquire);
++        let asked = count.saturating_sub(1).min(workers);
++        if asked == 0 {
++            return false;
++        }
++        let Some(_taken) = self.taken.try_lock() else {
++            return false;
++        };
++        let next = AtomicUsize::new(0);
++        // SAFETY: the lifetime alone changes: no worker calls it after this frame, which waits
++        // below for every one asked, whatever this thread's own part does.
++        let lasting = unsafe {
++            std::mem::transmute::<*const Work<'_>, *const Work<'static>>(std::ptr::from_ref(work))
++        };
++        {
++            let mut state = self.state.lock();
++            state.job = Some(Job {
++                work: lasting,
++                next: &raw const next,
++                count,
++            });
++            state.to_claim = asked;
++            state.remaining = asked;
++        }
++        self.wake.notify_all();
++        // However this thread's own part ends, the unwind of a panic among them, no worker is in
++        // the work past here.
++        let ended = Ended(self);
++        drain(work, &next, count);
++        drop(ended);
++        if std::mem::take(&mut self.state.lock().panicked) {
++            resume_unwind(Box::new("a page-sync worker's part panicked"));
++        }
++        true
++    }
++
++    /// A worker's life: each job, as many indices of it as it finds.
++    fn work(&self) {
++        loop {
++            let job = {
++                let mut state = self.state.lock();
++                loop {
++                    match state.job {
++                        Some(job) if state.to_claim > 0 => {
++                            state.to_claim -= 1;
++                            break job;
++                        }
++                        _ => self.wake.wait(&mut state),
++                    }
++                }
++            };
++            let _part = Part(self);
++            // SAFETY: the job was claimed under the lock while its caller was in `run`, which
++            // waits for this worker's `Part` to go before the work and `next` do.
++            let (work, next) = unsafe { (&*job.work, &*job.next) };
++            drain(work, next, job.count);
++        }
++    }
++}
++
++/// Held by [`Pool::run`] while workers may use its job: dropped, it waits for each that took it.
++struct Ended<'a>(&'a Pool);
++
++impl Drop for Ended<'_> {
++    fn drop(&mut self) {
++        let mut state = self.0.state.lock();
++        // A worker not yet awake is not waited for: it finds no job.
++        state.remaining -= state.to_claim;
++        state.to_claim = 0;
++        state.job = None;
++        while state.remaining > 0 {
++            self.0.done.wait(&mut state);
++        }
++    }
++}
++
++/// Held by a worker for its part of a job: dropped, the part is done.
++struct Part<'a>(&'a Pool);
++
++impl Drop for Part<'_> {
++    fn drop(&mut self) {
++        let mut state = self.0.state.lock();
++        // A panic of the work ends this worker's thread: no later job counts on it.
++        if std::thread::panicking() {
++            state.panicked = true;
++            self.0.workers.fetch_sub(1, Ordering::Release);
++        }
++        state.remaining -= 1;
++        if state.remaining == 0 {
++            self.0.done.notify_one();
++        }
++    }
++}
++
++/// Calls `work` with each index below `count` this thread takes from `next`.
++fn drain(work: &Work<'_>, next: &AtomicUsize, count: usize) {
++    loop {
++        let index = next.fetch_add(1, Ordering::Relaxed);
++        if index >= count {
++            return;
++        }
++        work(index);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use super::*;
++
++    /// A pool of the test's own with `workers`.
++    fn pool(workers: usize) -> &'static Pool {
++        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
++        pool.spawn(workers);
++        pool
++    }
++
++    /// Every index is called once, on any number of jobs one after another, and every call has
++    /// returned as `run` does.
++    #[test]
++    fn a_job_s_every_index_is_called_once() {
++        let pool = pool(2);
++        for count in (2..40).cycle().take(4_000) {
++            let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
++            assert!(pool.run(count, &|i| {
++                calls[i].fetch_add(1, Ordering::Relaxed);
++            }));
++            assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
++        }
++    }
++
++    /// The indices are taken by several threads at once: each of the first three waits for the
++    /// others.
++    #[test]
++    fn the_workers_take_part() {
++        let pool = pool(2);
++        let met = std::sync::Barrier::new(3);
++        assert!(pool.run(3, &|_| {
++            met.wait();
++        }));
++    }
++
++    /// No worker, one index, or another caller's job: nothing is called and the caller is told.
++    #[test]
++    fn a_caller_the_workers_cannot_help_does_its_work_alone() {
++        let called = AtomicUsize::new(0);
++        let count = |_| {
++            called.fetch_add(1, Ordering::Relaxed);
++        };
++        assert!(!pool(0).run(8, &count));
++        let pool = pool(2);
++        assert!(!pool.run(1, &count));
++        assert!(pool.run(2, &|_| assert!(!pool.run(8, &count))));
++        assert_eq!(called.load(Ordering::Relaxed), 0);
++    }
++
++    /// A panic of the work, on the caller's thread or a worker's, reaches the caller once no
++    /// thread runs the work, and the next job is done, by the workers left where there are any.
++    #[test]
++    fn a_panic_reaches_the_caller_and_leaves_the_pool_whole() {
++        let pool = pool(2);
++        let running = AtomicUsize::new(0);
++        let met = std::sync::Barrier::new(3);
++        let panicked = std::thread::scope(|scope| {
++            let ran = scope.spawn(|| {
++                pool.run(3, &|i| {
++                    met.wait();
++                    if i == 0 {
++                        resume_unwind(Box::new("doomed"));
++                    }
++                    running.fetch_add(1, Ordering::SeqCst);
++                    std::thread::sleep(Duration::from_millis(20));
++                    running.fetch_sub(1, Ordering::SeqCst);
++                })
++            });
++            let panicked = ran.join().is_err();
++            assert_eq!(running.load(Ordering::SeqCst), 0);
++            panicked
++        });
++        assert!(panicked);
++        let called = AtomicUsize::new(0);
++        assert!(pool.run(8, &|_| {
++            called.fetch_add(1, Ordering::Relaxed);
++        }));
++        assert_eq!(called.load(Ordering::Relaxed), 8);
++    }
++}
