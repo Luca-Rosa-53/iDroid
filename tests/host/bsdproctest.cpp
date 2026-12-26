@@ -8,6 +8,7 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
@@ -217,6 +219,11 @@ bool net_is_internal_fd(int) { return false; }
 bool copy_out(uint64_t dst, const void* src, size_t n) {
   if (g_fail_copy_out || !dst) return false;
   memcpy(reinterpret_cast<void*>(dst), src, n);
+  return true;
+}
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!src) return false;
+  memcpy(dst, reinterpret_cast<const void*>(src), n);
   return true;
 }
 }  // namespace trap
@@ -440,6 +447,23 @@ void test_rusage_coalitions_and_misc() {
   g_may_signal = true;
   auto term = call_proc(7, 200, 0, 0, nullptr, 0);
   check(!term.err && term.v0 == SIGKILL && g_terminated_pid == 200, "TERMINATE returns SIGKILL and terminates");
+
+  // SETCONTROL's thread name (pthread_setname_np)
+  char process[16] = {}, first[16] = {}, named[16] = {};
+  prctl(PR_GET_NAME, process, 0, 0, 0);
+  char title[] = "streaming loader 1";
+  const auto main_thread = call_proc(5, 100, 2, 0, title, sizeof title - 1);
+  prctl(PR_GET_NAME, first, 0, 0, 0);
+  check(!main_thread.err && !strcmp(first, process), "SETCONTROL leaves the first thread the process's name");
+  int32_t err = -1;
+  std::thread([&] {
+    err = call_proc(5, 100, 2, 0, title, sizeof title - 1).err;
+    prctl(PR_GET_NAME, named, 0, 0, 0);
+  }).join();
+  check(!err && !strcmp(named, "streaming loade"), "SETCONTROL names another thread, cut to the host's length");
+  char lengthy[64] = {};
+  check(call_proc(5, 100, 2, 0, lengthy, sizeof lengthy).err == d::ENAMETOOLONG_, "SETCONTROL refuses 64 bytes");
+  check(call_proc(5, 100, 2, 0, nullptr, 4).err == d::EFAULT_, "SETCONTROL EFAULT on a bad name");
 
   // DIRTYCONTROL & SET_DYLD_IMAGES
   auto dc = call_proc(8, 100, 2, 1, nullptr, 0);
