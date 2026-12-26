@@ -402,9 +402,10 @@ bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const Memo
 bool is_reapable_idle_managed_appex(const char* path, const DirtyState& dirty,
                                     const MemoryStatus& memstat, bool held, int64_t held_since_ns,
                                     int64_t now_ns, int64_t min_idle_ns);
-// Tracks paths reaped by proactive kIdleExit so daemons immediately respawned by a live XPC
-// client are detected as client-pinned and never churned in a respawn loop, while truly
-// one-shot daemons remain reapable if started again much later.
+// Tracks paths reaped by proactive kIdleExit, or shed as idle daemons by the swap policy, so
+// daemons immediately respawned by a live XPC client are detected as client-pinned and never
+// churned in a respawn loop, while truly one-shot daemons remain reapable if started again much
+// later.
 class IdleExitHistory {
  public:
   static constexpr int64_t kFastRespawnNs = 300000000000LL;  // 5 minutes

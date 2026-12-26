@@ -2525,7 +2525,8 @@ void shed_under_pressure() {
     int32_t host;
     int tier;
     bool from_swap_policy;
-    int64_t stamp_ns;  // held_since_ns (susp_apps) or clean_at_ns (idle_cands)
+    int64_t stamp_ns;  // held_since_ns (susp_apps) or when it went idle (idle_cands, and the
+                       // victims from_swap_policy)
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
@@ -2562,7 +2563,8 @@ void shed_under_pressure() {
         victims[n].host = p.host_pid;
         victims[n].tier = tier;
         victims[n].from_swap_policy = from_swap_policy;
-        victims[n].stamp_ns = 0;
+        victims[n].stamp_ns =
+            from_swap_policy ? std::max(p.dirty.clean_at_ns, p.memstat.idle_since_ns) : 0;
         snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
         ++n;
       }
@@ -2597,6 +2599,13 @@ void shed_under_pressure() {
   // Keep kills under the swap/background policy strictly bounded by sp.swap_budget,
   // independent of orig_budget reserved for candidates eligible under the original policy.
   static ShedHistory history;
+  // Daemons a live client starts again at once are pinned out of the idle exit and of the swap
+  // policy alike. ShedHistory alone does not stop that loop: a daemon asked for every minute or
+  // so comes back after twice its first wait, which starts the wait over each time. While swap
+  // stays full, as it does for as long as a big game runs, every daemon in use would be killed
+  // and launched again without end, at the game's cost and for no memory. Under severe_pct
+  // shed_tier picks daemons itself, pinned or not.
+  static IdleExitHistory idle_history;
   const bool severe = pct < levels.severe_pct;
   int orig_killed = 0;
   int swap_killed = 0;
@@ -2656,6 +2665,8 @@ void shed_under_pressure() {
         if (orig_killed >= orig_budget) continue;
       }
       if (!history.may_shed(victims[i].path, now, severe)) continue;
+      if (victims[i].from_swap_policy && !idle_history.may_reap(victims[i].path, victims[i].stamp_ns))
+        continue;
       if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now,
                        victims[i].from_swap_policy && sp.shed_idle_daemons)) {
         continue;
@@ -2668,6 +2679,7 @@ void shed_under_pressure() {
       }
       record_killed(victims[i].pid);
       history.shed(victims[i].path, now);
+      if (victims[i].from_swap_policy) idle_history.reaped(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
            tier == 2 ? ", at work" : "");
@@ -2677,7 +2689,6 @@ void shed_under_pressure() {
   // 3. Proactive XNU-style idle-exit for clean kIdleExit processes (longest-idle first),
   // strictly capped by iep.budget and protected by IdleExitHistory so daemons respawned
   // quickly by live clients are pinned out and never churned in a loop.
-  static IdleExitHistory idle_history;
   if (iep.budget > 0 && nidle > 0) {
     std::sort(idle_cands, idle_cands + nidle, [](const Victim& a, const Victim& b) {
       return a.stamp_ns < b.stamp_ns;

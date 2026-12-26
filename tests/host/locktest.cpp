@@ -983,6 +983,32 @@ int main() {
           printf("IdleExitHistory(one-shot later reap): FAILED\n");
           failures++;
         }
+        // The swap policy asks both histories. A daemon its clients ask for again and again (back
+        // 60 s after each kill, idle 10 s later) outlives the first wait of ShedHistory twice over
+        // each time, so that alone kills it for as long as swap stays full; with IdleExitHistory
+        // it goes once.
+        auto kills_in_half_an_hour = [&](bool pins) {
+          const char* path = "/usr/libexec/nehelper";
+          proc::ShedHistory shed;
+          proc::IdleExitHistory idle;
+          int kills = 0;
+          int64_t idle_at = 100 * kSec;
+          for (int64_t t = 110 * kSec; t < 1910 * kSec; t += kSec) {
+            if (t - idle_at < proc::DirtyState::kIdleAfterNs) continue;
+            if (!shed.may_shed(path, t, false)) continue;
+            if (pins && !idle.may_reap(path, idle_at)) continue;
+            shed.shed(path, t);
+            idle.reaped(path, t);
+            idle_at = t + 60 * kSec;
+            ++kills;
+          }
+          return kills;
+        };
+        if (kills_in_half_an_hour(false) < 20 || kills_in_half_an_hour(true) != 1) {
+          printf("IdleExitHistory(swap policy's respawn loop): FAILED (%d without, %d with)\n",
+                 kills_in_half_an_hour(false), kills_in_half_an_hour(true));
+          failures++;
+        }
       }
       // macOS never sheds suspended apps.
       const auto mac_p = proc::swap_pressure_policy(11274928, 2136556, 12582908, 5754272, 60 * kSec, true);
