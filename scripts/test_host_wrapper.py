@@ -80,6 +80,7 @@ EXPECTED_HOST_ORDER = [
     "vulkanadapttest",
     "vulkanshimtest",
     "gpuperftest",
+    "heatlogtest",
     "memwarmtest",
     "readaheadtest",
     "cputopotest",

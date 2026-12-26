@@ -105,6 +105,7 @@
 #include "frame_hint.hpp"
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
+#include "heat_log.hpp"
 #include "peer_watch.hpp"
 #include "surface_writes.hpp"
 #include "queue_waiters.hpp"
@@ -4559,6 +4560,7 @@ int main(int argc, char** argv) {
   pthread_sigmask(SIG_BLOCK, &dump_set, nullptr);
   threads::install();
   start_binder_pool();
+  HeatLog::start(say);
   static Host host;
   static DisplayOut display(say);
   host.set_present_drawn_ms(present_wait_ms);
