@@ -4736,3 +4736,45 @@ func TestWatchHealthliteMigration(t *testing.T) {
 		}
 	}
 }
+
+// A root that a build with one daemon for everything prepared: that job goes, and the name
+// lookups' service with it, to idroid-dns where that is and to mDNSResponder where it is not.
+func TestOwnJobsReplaceUnifiedDaemon(t *testing.T) {
+	const service = "com.apple.dnssd.service"
+	for _, dns := range []bool{true, false} {
+		root := t.TempDir()
+		bin := filepath.Join(root, "usr/libexec")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if dns {
+			if err := os.WriteFile(filepath.Join(bin, "idroid-dns"), []byte("dns"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lds := map[string]any{
+			mdnsJobKey: map[string]any{"MachServices": map[string]any{"com.apple.mDNSResponder.control": true}},
+			unifiedJobKey: map[string]any{
+				"Label":        "dev.idroid.daemon",
+				"MachServices": map[string]any{service: true},
+			},
+		}
+		if !ownJobs(root, lds) {
+			t.Fatalf("dns=%t: nothing changed", dns)
+		}
+		if lds[unifiedJobKey] != nil {
+			t.Errorf("dns=%t: the unified daemon's job is still there", dns)
+		}
+		if lds[installerJobKey] == nil {
+			t.Errorf("dns=%t: no installer job", dns)
+		}
+		mdns := lds[mdnsJobKey].(map[string]any)["MachServices"].(map[string]any)
+		job, _ := lds[dnsJobKey].(map[string]any)
+		if (job != nil) != dns || (mdns[service] == true) == dns {
+			t.Errorf("dns=%t: dns job %v, mDNSResponder's services %v", dns, job, mdns)
+		}
+		if ownJobs(root, lds) {
+			t.Errorf("dns=%t: changed again", dns)
+		}
+	}
+}

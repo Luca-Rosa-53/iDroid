@@ -3647,6 +3647,15 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
+// The log's word on connections to the network that failed, a few a process: who and why, not
+// where to. error is Linux's.
+void note_connect_failure(int error) {
+  static std::atomic<uint32_t> failures{0};
+  if (failures.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+  const char* base = strrchr(g_exe_path, '/');
+  logf("ikernel: %s: a connection failed: %s", base ? base + 1 : g_exe_path, strerror(error));
+}
+
 Sys connect_socket(int fd, Address& dst) {
   if (int e = route_carplay(fd, dst)) {
     kevent::socket_ready(fd);
@@ -3685,6 +3694,7 @@ Sys connect_socket(int fd, Address& dst) {
       if (auto meta = socket_meta(fd, inet))
         meta->connect_attempted.store(true, std::memory_order_release);
     }
+    if (inet && !lo_routed(dst)) note_connect_failure(connect_err);
     kevent::socket_ready(fd);
   }
   return result;
@@ -3715,6 +3725,7 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  if (value) note_connect_failure(value);
   if (!value) tcp_endpoints::connected(fd);
   return option_result(a, value ? d::err(value) : 0, n);
 }
@@ -5934,6 +5945,18 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
   return true;
 }
 
+// The log's word on whether names are found: the first one that is, and the first that are not.
+// Not which names, which are the user's.
+void note_lookup(bool found, bool android, std::chrono::steady_clock::time_point asked) {
+  static std::atomic<uint32_t> founds{0}, misses{0};
+  const uint32_t n = (found ? founds : misses).fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n > (found ? 1u : 16u)) return;
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - asked).count();
+  logf("ikernel: name lookups: %s through %s in %lld ms", found ? "the first found" : "one not found",
+       android ? "Android's resolver" : "the network's servers", static_cast<long long>(ms));
+}
+
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
@@ -5970,6 +5993,7 @@ Sys resolve4(const uint64_t* a) {
 
   uint8_t stage[256] = {};
   const size_t stage_cap = std::min<size_t>(cap, sizeof stage);
+  const auto asked = std::chrono::steady_clock::now();
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::err(errno));
   timeval tv{5, 0};
@@ -5993,6 +6017,7 @@ Sys resolve4(const uint64_t* a) {
       resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
     }
   }
+  note_lookup(out_len != 0, used_android_dns, asked);
   if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
   if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
   return Sys::ok();

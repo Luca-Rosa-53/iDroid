@@ -851,6 +851,9 @@ const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
+
+// The one daemon that took the place of all of these in some builds, and of which this one has none.
+const unifiedJobKey = "/System/Library/LaunchDaemons/dev.idroid.daemon.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -887,7 +890,7 @@ func cellularJob() map[string]any {
 }
 
 // Bump whenever installerJob, locationJob, cellularJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v3"
+const ownJobsStampVersion = "own-v5"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
@@ -970,6 +973,14 @@ func ownJobs(root string, lds map[string]any) bool {
 	mdns, _ := lds[mdnsJobKey].(map[string]any)
 	services, _ := mdns["MachServices"].(map[string]any)
 	const service = "com.apple.dnssd.service"
+	if job, ok := lds[unifiedJobKey].(map[string]any); ok {
+		// It had taken the name lookups' service: back to mDNSResponder, for idroid-dns to take.
+		delete(lds, unifiedJobKey)
+		if took, _ := job["MachServices"].(map[string]any); took[service] != nil && services != nil {
+			services[service] = true
+		}
+		changed = true
+	}
 	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	if err == nil && services != nil {
 		// Started with the system, not by its first DNS-SD request: libc's lookups reach

@@ -57,6 +57,7 @@ final class GuestFiles {
             registry(c, root);
             return;
         }
+        removeUnifiedDaemon(root);
         if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
@@ -569,6 +570,18 @@ final class GuestFiles {
         } catch (IOException missing) {
             return false;
         }
+    }
+
+    /**
+     * Takes away what some builds put into iOS and this one does not have: one daemon in the
+     * place of all of iDroid's, and the libraries launchd put into every process. fwprep takes
+     * the daemon's job out of launchd's list (ownJobs).
+     */
+    private static void removeUnifiedDaemon(File root) {
+        new File(root, "usr/libexec/idroid-daemon").delete();
+        new File(root, "usr/lib/launchdhook-idroid.dylib").delete();
+        new File(root, "usr/lib/SystemHook-idroid.dylib").delete();
+        new File(root.getParentFile(), "idroid-daemon.sock").delete();
     }
 
     /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
