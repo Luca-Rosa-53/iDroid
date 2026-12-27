@@ -128,10 +128,10 @@ index b77b3514ac8fe3850d422650a52a4bd2552904b7..d6c4fcae34c78c1c0c23b5ad8238ec6b
  CHECK(sizeof(RgfxSurfaceFacts) == 40);
  CHECK(offsetof(RgfxSurfaceFacts, chroma_offset) == 0x10);
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..1ae781778d9ffa458fd7bae18aba8203da62d55e 100644
+index 00c8729c40501f438df6e369a26fa0a7044caf77..208ac8d29491b77ef122e5e5be27f9ba930bcfb8 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -6269,7 +6269,7 @@ mod tests {
+@@ -6276,7 +6276,7 @@ mod tests {
          assert!(device.new_command_queue_unshared().is_some());
          assert!(matches!(device.new_event(OnFault::Return), Ok(Some(_))));
          assert!(matches!(device.new_fence(), Ok(Some(_))));

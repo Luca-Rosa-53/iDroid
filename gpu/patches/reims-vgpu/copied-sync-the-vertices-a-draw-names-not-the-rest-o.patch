@@ -1034,7 +1034,7 @@ index 4d1dac5d5f19b0cefe40ab6a8b2ae34720c7cbd1..087d671fe020ec6d5e1176b5d22acd2a
  
      /// Once a draw or a dispatch can write a binding, the command buffer keeps every byte of its
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 1ae781778d9ffa458fd7bae18aba8203da62d55e..27b1fa9dd7bc04d574c2dda6b5d055e1e412bcdf 100644
+index 208ac8d29491b77ef122e5e5be27f9ba930bcfb8..729643d71747171acfc796580791994202bd7aab 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 @@ -2556,9 +2556,10 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
@@ -1392,10 +1392,10 @@ index 208bf1dd79ad0d510c4d8fb04a4958f09c4f845e..4e13d185779ab9af8562f68f74835c81
  }
  
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 1c7cb0fca3ceab08165f150191574e92b53d608e..3e3b2e4253ee68d80791a0c1bf37b84b566fbf46 100644
+index eca426f61d6d63918e0b0c186075dd43b389d4cd..db1bfb2a02cc84853856372f8842330bf6e33144 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -1002,16 +1002,25 @@ impl Drop for CountsRewrite {
+@@ -1010,16 +1010,25 @@ impl Drop for CountsRewrite {
  }
  
  /// The counts' rewrite thread ([`CountsRewrite`]): a write of the counts that changed every
