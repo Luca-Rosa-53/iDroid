@@ -238,11 +238,6 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
   memcpy(reinterpret_cast<void*>(dst), src, n);
   return true;
 }
-bool copy_in(void* dst, uint64_t src, size_t n) {
-  if (!src) return false;
-  memcpy(dst, reinterpret_cast<const void*>(src), n);
-  return true;
-}
 }  // namespace trap
 
 }  // namespace idroid
