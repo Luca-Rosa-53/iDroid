@@ -59,3 +59,5 @@ graphics-give-the-guest-three-times-as-many-texture-.patch
 copied-share-a-commit-s-syncs-of-many-copies-among-t.patch
 copied-sync-the-bytes-a-draw-s-functions-reach-not-w.patch
 copied-sync-the-vertices-a-draw-names-not-the-rest-o.patch
+pool-say-how-Shared-blocks-get-their-files.patch
+fault-name-the-lost-compute-encoders-kernels-and-tex.patch

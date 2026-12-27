@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:57:01 +0000
+Subject: [PATCH] fault: name the lost compute encoders' kernels and textures
+
+A lost device's lines listed a guest's compute encoder as "compute" and
+the buffers it bound, so two losses in the same compute work could not
+be told from two in different work. Keep the kernels each compute
+encoder runs, its library's file and its name each, and the textures it
+binds, and list them with the command buffers in flight.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ .../src/rt_platform/compute.rs                | 13 ++-
+ .../reims-vgpu-vulkan/src/rt_platform/diag.rs | 10 +++
+ .../src/rt_platform/fault.rs                  | 84 +++++++++++++++++--
+ 3 files changed, 99 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index 89248d2d5c2bd50803c17b5a7b354ef735aa56d9..ecc4099ef692b5e56139ce7c8dac32bc7f3402c1 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -546,7 +546,8 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
+ }
+ 
+ /// Notes in `names` what `cmd` names (`super::fault`'s docs, "The command buffers in flight"): the
+-/// buffers it binds, and the heaps and resources it declares, by their names.
++/// buffers and textures it binds, the heaps and resources it declares, and the kernels it runs, by
++/// their names.
+ fn note_names(names: &mut EncoderNames, cmd: &ComputeCmd<'_, RtPlatform>) {
+     match cmd {
+         ComputeCmd::SetBuffers { buffers, .. }
+@@ -561,6 +562,16 @@ fn note_names(names: &mut EncoderNames, cmd: &ComputeCmd<'_, RtPlatform>) {
+             }
+         }
+         ComputeCmd::UseResources { resources, .. } => note_declared(names, resources),
++        ComputeCmd::SetTextures { textures, .. } => {
++            for texture in textures.iter().flatten() {
++                names.bound_textures.add_named(texture.named());
++            }
++        }
++        ComputeCmd::SetComputePipelineState { state: Some(state) } => {
++            if let Some(kernel) = state.kernel() {
++                names.runs(kernel);
++            }
++        }
+         _ => {}
+     }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+index 60d02dff2bae5cb3359c04f760a63c41a8cae551..a30ababaa573f3a556237acedd89db9bd68932d7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+@@ -2242,6 +2242,16 @@ pub struct FunctionName {
+ }
+ 
+ impl FunctionName {
++    /// One a test makes up.
++    #[cfg(test)]
++    pub fn made_up(library: u8, name: &str) -> FunctionName {
++        FunctionName {
++            library: [library; 8],
++            index: 0,
++            name: name.into(),
++        }
++    }
++
+     /// The name of `f`.
+     pub fn of(f: &metal2vulkan::library::Function) -> FunctionName {
+         let mut library = [0; 8];
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5c0f63543 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+@@ -123,7 +123,9 @@
+ //! its commit's time on the wall clock; and its encoders' names ([`EncoderNames`]), in their
+ //! order. An encoder's names are its kind; a render encoder's pass's attachments, each by its
+ //! texture's name; and, by name, the heaps its `useHeap:` calls declare, the buffers and textures
+-//! its `useResource:` calls declare, and the buffers its `set*Buffer:` calls bind, refused or not.
++//! its `useResource:` calls declare, and the buffers its `set*Buffer:` calls bind, refused or not;
++//! and, of a compute encoder, the textures its `setTexture:` calls bind and the kernels of the
++//! pipeline states it sets ([`FunctionName`]), the first [`KERNELS_KEPT`].
+ //! An encoder of a command buffer of the host's own (one its caller named no work for) names its
+ //! operands too ([`Operands`]): a blit encoder, the buffers and textures its copies read, and
+ //! those its copies, fills and mipmap generations write; a render encoder, the textures its
+@@ -193,7 +195,7 @@ use crate::core::sync::{Condvar, Mutex};
+ 
+ use super::RtObj;
+ use super::buffer::{KnownBlocks, RtBuffer};
+-use super::diag::Point;
++use super::diag::{FunctionName, Point};
+ use super::heap::RtHeap;
+ use super::pipeline::RtComputePipeline;
+ use super::render_pipeline::RtRenderPipeline;
+@@ -1060,6 +1062,9 @@ pub const KINDS_LISTED: usize = 32;
+ /// lists of each of its lists.
+ pub const IDS_KEPT: usize = 32;
+ 
++/// How many kernels a compute encoder's names keep.
++pub const KERNELS_KEPT: usize = 8;
++
+ /// How many render passes the oldest command buffer's line lists; the rest are counted.
+ pub const PASSES_LISTED: usize = 16;
+ 
+@@ -1211,6 +1216,11 @@ pub struct EncoderNames {
+     pub declared_textures: Ids,
+     /// The buffers its `set*Buffer:` calls bind (`setTessellationFactorBuffer:` among them).
+     pub bound_buffers: Ids,
++    /// The textures a compute encoder's `setTexture:` calls bind.
++    pub bound_textures: Ids,
++    /// The kernels of the pipeline states a compute encoder sets, each once, in the order first
++    /// set: the first [`KERNELS_KEPT`].
++    pub kernels: Vec<FunctionName>,
+     /// What it reads and writes beside those, for an encoder that names its operands, of a
+     /// command buffer of the host's own; `None` for any other, which notes none.
+     pub operands: Option<Operands>,
+@@ -1226,10 +1236,19 @@ impl EncoderNames {
+             declared_buffers: Ids::default(),
+             declared_textures: Ids::default(),
+             bound_buffers: Ids::default(),
++            bound_textures: Ids::default(),
++            kernels: Vec::new(),
+             operands: None,
+         }
+     }
+ 
++    /// Notes that it sets a pipeline state of `kernel`.
++    pub fn runs(&mut self, kernel: &FunctionName) {
++        if self.kernels.len() < KERNELS_KEPT && !self.kernels.contains(kernel) {
++            self.kernels.push(kernel.clone());
++        }
++    }
++
+     /// It, naming its operands from now on where `operands`: an encoder of a command buffer of
+     /// the host's own.
+     pub fn naming_operands(mut self, operands: bool) -> EncoderNames {
+@@ -1237,13 +1256,23 @@ impl EncoderNames {
+         self
+     }
+ 
+-    /// The encoder as its command buffer's entry on the line lists it: its kind; and, where it
++    /// The encoder as its command buffer's entry on the line lists it: its kind, with the kernels
++    /// a compute encoder of the guest's runs; and, where it
+     /// names its operands, a render encoder's attachments and the textures and buffers it binds,
+     /// a blit encoder's sources and destinations, a compute encoder's buffers bound.
+     fn told(&self) -> String {
+         let kind = self.kind.name();
+         let Some(operands) = &self.operands else {
+-            return kind.to_owned();
++            return match self.kernels.is_empty() {
++                true => kind.to_owned(),
++                false => {
++                    let kernels = self.kernels.iter().map(FunctionName::to_string);
++                    format!(
++                        "{kind} running {}",
++                        kernels.collect::<Vec<_>>().join(" and ")
++                    )
++                }
++            };
+         };
+         let buffers = (!self.bound_buffers.is_empty())
+             .then(|| format!("the buffers {}", self.bound_buffers.text()));
+@@ -1484,13 +1513,14 @@ impl Flight {
+     /// encoders declare and the buffers they bind.
+     fn names(&self) -> String {
+         let (mut passes, mut more_passes) = (Vec::new(), 0);
+-        let mut lists: [Ids; 4] = Default::default();
++        let mut lists: [Ids; 5] = Default::default();
+         for (at, encoder) in self.encoders.iter().enumerate() {
+             let of = [
+                 &encoder.heaps,
+                 &encoder.declared_buffers,
+                 &encoder.declared_textures,
+                 &encoder.bound_buffers,
++                &encoder.bound_textures,
+             ];
+             for (list, of) in lists.iter_mut().zip(of) {
+                 list.join(of);
+@@ -1513,11 +1543,18 @@ impl Flight {
+                 passes.join("; ")
+             ),
+         };
+-        let [heaps, buffers, textures, bound] = lists.map(|list| list.text());
++        let computed = match lists[4].is_empty() {
++            true => String::new(),
++            false => format!(
++                "; the textures its compute encoders bind: {}",
++                lists[4].text()
++            ),
++        };
++        let [heaps, buffers, textures, bound, _] = lists.map(|list| list.text());
+         format!(
+             "{passes}; the heaps its encoders declare (useHeap:): {heaps}; the buffers they \
+              declare (useResource:): {buffers}; the textures they declare (useResource:): \
+-             {textures}; the buffers they bind: {bound}"
++             {textures}; the buffers they bind: {bound}{computed}"
+         )
+     }
+ }
+@@ -3306,6 +3343,39 @@ mod tests {
+         );
+     }
+ 
++    /// A guest's compute encoder is told with the kernels it runs, each once and the first
++    /// [`KERNELS_KEPT`], and the oldest's line ends with the textures its compute encoders bind.
++    #[test]
++    fn the_in_flight_lines_name_a_compute_encoder_s_kernels_and_textures() {
++        let flights = Flights::default();
++        let mut one = EncoderNames::new(EncoderKind::Compute);
++        let (inject, compact) = (
++            FunctionName::made_up(0xab, "inject"),
++            FunctionName::made_up(0xcd, "compact"),
++        );
++        for kernel in [&inject, &compact, &inject] {
++            one.runs(kernel);
++        }
++        one.bound_textures = ids(&[0x300_0000_0022]);
++        let mut many = EncoderNames::new(EncoderKind::Compute);
++        for at in 0..KERNELS_KEPT as u8 + 2 {
++            many.runs(&FunctionName::made_up(at, "k"));
++        }
++        assert_eq!(many.kernels.len(), KERNELS_KEPT);
++        flights.add(Flight {
++            cb: Some(0x300_0000_0010),
++            part: None,
++            by: CommittedBy::Platform,
++            committed: LOSS - 40 * MS,
++            encoders: vec![one, EncoderNames::new(EncoderKind::Compute)],
++        });
++        let lines = flights.lines("GPU (10de:2204)", LOSS);
++        let encoders = format!("its encoders (2): compute running {inject} and {compact}, compute");
++        assert!(lines[0].contains(&encoders), "{}", lines[0]);
++        let textures = "; the textures its compute encoders bind: 0x30000000022\n";
++        assert!(lines[1].ends_with(textures), "{}", lines[1]);
++    }
++
+     /// The in-flight lines list the first [`FLIGHTS_LISTED`] command buffers, a command buffer's
+     /// first [`KINDS_LISTED`] runs of encoders of one kind, the oldest's first [`PASSES_LISTED`]
+     /// passes and, of each of its lists, the first [`IDS_KEPT`] ids, and count the rest.

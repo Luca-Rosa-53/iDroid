@@ -1,0 +1,1192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:54:49 +0000
+Subject: [PATCH] Runtime: import Shared pool blocks where no DMA_BUF is
+ exported
+
+A driver that lists no VK_EXT_external_memory_dma_buf had no Shared pool
+blocks another process could map, so its consumer kept a copy of every
+buffer the guest writes: Qualcomm's own driver for the Adreno 750 is
+one. It does import Android hardware buffers, which Android makes of
+the same dma-bufs.
+
+Where the driver exports none, make the memory outside Vulkan and
+import it: on Android a hardware buffer of bytes, whose file comes out
+of AHardwareBuffer_sendHandleToUnixSocket, and on Linux a memory file,
+imported as host memory. Nothing in Vulkan promises that a mapping of
+that file is coherent with the GPU, so the device is asked as the
+consumer first wants such blocks: the GPU copies 1 MiB the CPU has just
+written, and writes 1 MiB the CPU holds in its caches, twice. A device
+that fails keeps its copies. Device::shared_dmabuf_report says which way
+was taken, or why none was.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   6 +-
+ crates/metal2vulkan-runtime/src/device.rs     |  35 +-
+ crates/metal2vulkan-runtime/src/export.rs     |  64 +-
+ crates/metal2vulkan-runtime/src/hosted.rs     | 633 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |   2 +
+ crates/metal2vulkan-runtime/src/memory.rs     |  71 +-
+ crates/metal2vulkan-runtime/src/readback.rs   |  23 +
+ .../metal2vulkan-runtime/src/tests/hosted.rs  | 102 +++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/pass_barriers.rs                |   2 +
+ 11 files changed, 925 insertions(+), 15 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/hosted.rs
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/hosted.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 458383cf6ad3802bf4f61f42127626ae08b6e3a9..4721a2a8067d1281a13c62938bb596da15437a9a 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5580,9 +5580,11 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+   the two timestamp queries of a command buffer, which decide only its `gpu_start_time`, through
+   arithmetic defined for every value and never later than its `gpu_end_time`, read with no wait
+   once a host wait has seen its submission's progress value, so a pair the device never
+-  wrote (a submission it cancelled at a reset) reads as no times at once; and
++  wrote (a submission it cancelled at a reset) reads as no times at once;
+   `Texture::get_bytes`'s copy out of its staging span, whose bytes reach only the caller's
+-  buffer, at offsets and lengths from the call's checked region. The parameter ring
++  buffer, at offsets and lengths from the call's checked region; and the probe of memory made
++  outside Vulkan (`src/hosted.rs`), whose words, in buffers no guest has an address of, decide
++  only whether the device's Shared pool allocations are such memory. The parameter ring
+   and an indirect dispatch's arguments are read only by the GPU: the runtime writes the ring and
+   never reads it back, and never reads the arguments.
+ - Guest processes are not isolated from each other. One device serves every guest process, and
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..6188df1bb80f7126b22b5329ab09f0e3facbbe01 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1810,8 +1810,22 @@ impl Device {
+ 
+     /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF` fd
+     /// (available on Android drivers that pass the startup export + `mmap` coherence probe).
++    ///
++    /// Where the driver exports no `DMA_BUF`, the first call looks for another way to the same: the
++    /// host's own memory, imported ([`Device::shared_dmabuf_report`]).
+     pub fn exports_shared_dmabuf(&self) -> bool {
+-        self.shared.core.exports.shared_dmabuf()
++        let core = &self.shared.core;
++        core.exports.find_shared(core);
++        core.exports.shared_dmabuf()
++    }
++
++    /// No Metal counterpart: how `MemoryClass::Shared` pool allocations get a file other processes
++    /// map, in words, for a consumer's log: exported by the driver, or, where it exports no
++    /// `DMA_BUF`, made outside Vulkan (an Android hardware buffer of bytes) and imported, once the
++    /// GPU and the CPU have shown each other's writes in one; or why there is no such way.
++    pub fn shared_dmabuf_report(&self) -> String {
++        let core = &self.shared.core;
++        core.exports.find_shared(core)
+     }
+ 
+     /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds
+@@ -3003,6 +3017,25 @@ impl Core {
+         (three.linear_tiling_features, three.optimal_tiling_features)
+     }
+ 
++    /// Whether the device enabled the extension `name`.
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    pub(crate) fn enabled(&self, name: &std::ffi::CStr) -> bool {
++        self.extensions
++            .iter()
++            .any(|enabled| enabled.as_c_str() == name)
++    }
++
++    /// Whether the Shared memory type is host-coherent.
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    pub(crate) fn shared_coherent(&self) -> bool {
++        // SAFETY: the instance's own physical device.
++        let types =
++            unsafe { (self.instance.vk()).get_physical_device_memory_properties(self.physical) };
++        types.memory_types[self.memory_types.shared as usize]
++            .property_flags
++            .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
++    }
++
+     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
+         match class {
+             MemoryClass::Private => self.memory_types.private,
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index ef0005978c01920b30f5d1ef26d8659690def889..bfc8632c1b87765808c4214a02cb9da7d0c64042 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -110,6 +110,11 @@ pub(crate) struct Exports {
+     /// Shared pool over `dma-buf` descriptors (so hosts that disable the pool, e.g. `--no-pool`,
+     /// keep the original non-exported Shared allocation behavior).
+     shared_dmabuf_enabled: AtomicBool,
++    /// How such allocations are made where the driver exports no `DMA_BUF`: in memory made outside
++    /// Vulkan and imported ([`crate::hosted`]), or why not. Found as the consumer first asks
++    /// ([`Exports::find_shared`]), as it takes the GPU's own answer.
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    hosting: std::sync::OnceLock<Result<crate::hosted::Hosting, String>>,
+     /// Whether `VK_EXT_queue_family_foreign` is enabled, which a dma-buf's export needs.
+     pub(crate) foreign: bool,
+     /// Whether `VK_EXT_image_drm_format_modifier` is enabled, which a dma-buf's surface in place
+@@ -208,6 +213,8 @@ impl Exports {
+             offered,
+             shared_dmabuf_memory_type,
+             shared_dmabuf_enabled: AtomicBool::new(false),
++            #[cfg(any(target_os = "android", target_os = "linux"))]
++            hosting: std::sync::OnceLock::new(),
+             foreign: enabled(ash::ext::queue_family_foreign::NAME),
+             modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
+             #[cfg(unix)]
+@@ -247,13 +254,54 @@ impl Exports {
+ 
+     /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF`.
+     pub(crate) fn shared_dmabuf(&self) -> bool {
+-        self.shared_dmabuf_memory_type.is_some()
++        self.shared_dmabuf_memory_type.is_some() || self.hosts().is_some()
++    }
++
++    /// Looks for a way to give Shared pool allocations a file other processes map, once: the
++    /// driver's own export where the startup probe found it, else memory made outside Vulkan.
++    /// The way found, in words, or why there is none.
++    pub(crate) fn find_shared(&self, core: &crate::device::Core) -> String {
++        if let Some(index) = self.shared_dmabuf_memory_type {
++            return format!("exported as dma-bufs in memory type {index}");
++        }
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        let found = match self.hosting.get_or_init(|| {
++            // As the export's probe asks: a consumer of Shared memory that is not coherent keeps
++            // the copies it makes for it.
++            match core.shared_coherent() {
++                true => crate::hosted::Hosting::of(core),
++                false => Err("the device's Shared memory is not coherent".to_owned()),
++            }
++        }) {
++            Ok(hosting) => format!(
++                "no dma-buf export; imported from the host's own memory in memory type {}",
++                hosting.memory_type()
++            ),
++            Err(why) => format!("no dma-buf export, and none of the host's own memory: {why}"),
++        };
++        #[cfg(not(any(target_os = "android", target_os = "linux")))]
++        let found = {
++            let _ = core;
++            "no dma-buf export".to_owned()
++        };
++        found
++    }
++
++    /// How Shared pool allocations are made outside Vulkan, where they are.
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    pub(crate) fn hosts(&self) -> Option<&crate::hosted::Hosting> {
++        self.hosting.get()?.as_ref().ok()
++    }
++
++    #[cfg(not(any(target_os = "android", target_os = "linux")))]
++    fn hosts(&self) -> Option<()> {
++        None
+     }
+ 
+     /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds.
+     /// Returns `true` when the startup probe passed and exporting is now enabled.
+     pub(crate) fn enable_shared_dmabuf(&self) -> bool {
+-        if self.shared_dmabuf_memory_type.is_none() {
++        if !self.shared_dmabuf() {
+             return false;
+         }
+         self.shared_dmabuf_enabled.store(true, Ordering::Release);
+@@ -263,10 +311,14 @@ impl Exports {
+     /// Memory type index for `MemoryClass::Shared` `DMA_BUF`-exported pool allocations when both
+     /// supported by the device and opted into via [`Self::enable_shared_dmabuf`].
+     pub(crate) fn shared_dmabuf_memory_type(&self) -> Option<u32> {
+-        self.shared_dmabuf_enabled
+-            .load(Ordering::Acquire)
+-            .then_some(self.shared_dmabuf_memory_type)
+-            .flatten()
++        if !self.shared_dmabuf_enabled.load(Ordering::Acquire) {
++            return None;
++        }
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        if let Some(hosting) = self.hosts() {
++            return Some(hosting.memory_type());
++        }
++        self.shared_dmabuf_memory_type
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/hosted.rs b/crates/metal2vulkan-runtime/src/hosted.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd0e075bf5459dba409317c8cd153a605d5354d0
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/hosted.rs
+@@ -0,0 +1,633 @@
++//! Shared pool allocations in memory another process can map, on a driver that exports no dma-buf:
++//! the memory is made first, outside Vulkan, and imported.
++//!
++//! On Android it is a hardware buffer of bytes (`AHARDWAREBUFFER_FORMAT_BLOB`), which every
++//! driver that lists `VK_ANDROID_external_memory_android_hardware_buffer` imports, those among them
++//! that list no `VK_EXT_external_memory_dma_buf` (Qualcomm's own for the Adreno 750). The file
++//! behind it, a dma-buf, comes out of the NDK's one public way to give a buffer away,
++//! `AHardwareBuffer_sendHandleToUnixSocket`; the runtime maps it for its own reads and writes, and
++//! the consumer hands it to other processes, as it does an exported one
++//! ([`Block::dmabuf`](crate::Block::dmabuf)). On Linux it is a memory file, imported as host memory
++//! (`VK_EXT_external_memory_host`).
++//!
++//! Nothing in Vulkan says that a mapping of that file and the GPU see each other's writes with no
++//! cache maintenance, which is what `MemoryClass::Shared` is. So the device is asked: once, as the
++//! consumer first wants such blocks, the GPU copies out of a buffer the CPU has just written
++//! through the mapping, and into one whose lines the CPU has just read ([`agrees`]). A device
++//! that fails is one with no such blocks, and why is in
++//! [`Device::shared_dmabuf_report`](crate::Device::shared_dmabuf_report).
++
++use crate::error::Error;
++use crate::floor;
++use crate::memory;
++use ash::vk;
++use std::os::fd::{AsRawFd, OwnedFd};
++use std::ptr::NonNull;
++use std::sync::Arc;
++
++/// The bytes the GPU and the CPU show each other ([`agrees`]): more than a phone core's own
++/// caches hold clean and dirty lines of apart, in few enough for a frame's time.
++const PROBE_LEN: u64 = 1 << 20;
++
++/// How long the probe's copies may take. A GPU that takes longer is not asked again.
++const PROBE_WAIT_NANOS: u64 = 5_000_000_000;
++
++/// How this device imports such memory.
++pub(crate) struct Hosting {
++    #[cfg(target_os = "android")]
++    loader: ash::android::external_memory_android_hardware_buffer::Device,
++    #[cfg(not(target_os = "android"))]
++    loader: ash::ext::external_memory_host::Device,
++    /// The memory type every allocation is imported in.
++    memory_type: u32,
++}
++
++/// One allocation's memory, mapped. Its pages go when it is dropped and the driver's import of
++/// them is freed, in either order; the runtime drops it after.
++pub(crate) struct Hosted {
++    fd: Arc<OwnedFd>,
++    map: NonNull<u8>,
++    len: usize,
++    /// The bytes an import names, `allocationSize`.
++    pub(crate) size: u64,
++    /// The memory types the driver imports it in.
++    bits: u32,
++    #[cfg(target_os = "android")]
++    buffer: android::Buffer,
++}
++
++// SAFETY: the mapping and the hardware buffer are the process's, not a thread's, and nothing here
++// writes through them.
++unsafe impl Send for Hosted {}
++// SAFETY: as above.
++unsafe impl Sync for Hosted {}
++
++impl Drop for Hosted {
++    fn drop(&mut self) {
++        // SAFETY: the mapping is this value's own, made with this length.
++        unsafe { libc::munmap(self.map.as_ptr().cast(), self.len) };
++    }
++}
++
++/// The structure an import of [`Hosted`] chains to its `VkMemoryAllocateInfo`.
++#[cfg(target_os = "android")]
++pub(crate) type Import = vk::ImportAndroidHardwareBufferInfoANDROID<'static>;
++#[cfg(not(target_os = "android"))]
++pub(crate) type Import = vk::ImportMemoryHostPointerInfoEXT<'static>;
++
++/// The handle type of its imports, which the buffer bound to one names as it is made.
++#[cfg(target_os = "android")]
++pub(crate) const HANDLE: vk::ExternalMemoryHandleTypeFlags =
++    vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID;
++#[cfg(not(target_os = "android"))]
++pub(crate) const HANDLE: vk::ExternalMemoryHandleTypeFlags =
++    vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
++
++impl Hosted {
++    /// The file behind it, which another process maps.
++    pub(crate) fn fd(&self) -> Arc<OwnedFd> {
++        Arc::clone(&self.fd)
++    }
++
++    /// The runtime's own mapping, of the whole allocation.
++    pub(crate) fn map(&self) -> NonNull<u8> {
++        self.map
++    }
++
++    /// Whether the driver imports it in memory type `index`.
++    pub(crate) fn takes(&self, index: u32) -> bool {
++        self.bits & (1 << index) != 0
++    }
++
++    pub(crate) fn import(&self) -> Import {
++        #[cfg(target_os = "android")]
++        let import = Import::default().buffer(self.buffer.raw());
++        #[cfg(not(target_os = "android"))]
++        let import = Import::default()
++            .handle_type(HANDLE)
++            .host_pointer(self.map.as_ptr().cast());
++        import
++    }
++}
++
++/// The first `len` bytes of `fd`, mapped to read and write, shared.
++fn map(fd: &OwnedFd, len: usize) -> Option<NonNull<u8>> {
++    // SAFETY: a new mapping of a file, at an address the kernel picks.
++    let at = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            len,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            fd.as_raw_fd(),
++            0,
++        )
++    };
++    match at == libc::MAP_FAILED {
++        true => None,
++        false => NonNull::new(at.cast()),
++    }
++}
++
++/// The failure of a step outside Vulkan, as the pool's callers read an allocation's: out of host
++/// memory, which gives back what is idle and tries once more.
++fn out_of_memory(call: &'static str) -> Error {
++    Error::Vulkan {
++        call,
++        result: vk::Result::ERROR_OUT_OF_HOST_MEMORY,
++    }
++}
++
++/// The memory type for such imports, of those both `offered` by the memory and `listed` by its
++/// buffer: one the driver itself calls host-visible and coherent where there is one, cached and
++/// device-local first. A driver need not offer such a type for memory it did not make; what the
++/// caches do is the pages', so any other type is tried last, and [`agrees`] is the judge.
++fn memory_type(
++    offered: u32,
++    listed: u32,
++    memory: &vk::PhysicalDeviceMemoryProperties,
++) -> Option<u32> {
++    use vk::MemoryPropertyFlags as Is;
++    let coherent = Is::HOST_VISIBLE | Is::HOST_COHERENT;
++    [
++        coherent | Is::HOST_CACHED | Is::DEVICE_LOCAL,
++        coherent | Is::HOST_CACHED,
++        coherent | Is::DEVICE_LOCAL,
++        coherent,
++        Is::DEVICE_LOCAL,
++        Is::empty(),
++    ]
++    .into_iter()
++    .find_map(|wanted| {
++        (0..memory.memory_type_count).find(|&index| {
++            let is = memory.memory_types[index as usize].property_flags;
++            offered & listed & (1 << index) != 0
++                && is.contains(wanted)
++                && !is.contains(Is::PROTECTED)
++        })
++    })
++}
++
++/// A buffer of every usage over `hosted`, with its import.
++///
++/// # Safety
++///
++/// `device` is live and enabled the extension `hosting` was made with.
++unsafe fn bound(
++    device: &ash::Device,
++    hosted: &Hosted,
++    len: u64,
++    index: u32,
++) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
++    let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
++    let info = vk::BufferCreateInfo::default()
++        .push_next(&mut external)
++        .size(len)
++        .usage(floor::BUFFER_USAGE)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++    // SAFETY: the caller's; the driver imports the handle type for these usages.
++    let buffer = unsafe { device.create_buffer(&info, None) }
++        .map_err(|e| format!("vkCreateBuffer: {e:?}"))?;
++    let mut import = hosted.import();
++    let mut flags = memory::payload_flags();
++    let info = vk::MemoryAllocateInfo::default()
++        .allocation_size(hosted.size)
++        .memory_type_index(index)
++        .push_next(&mut flags)
++        .push_next(&mut import);
++    // SAFETY: the memory is `hosted`'s, which outlives the call and is imported in a type it takes.
++    let memory = match unsafe { device.allocate_memory(&info, None) } {
++        Ok(memory) => memory,
++        Err(error) => {
++            // SAFETY: nothing used the buffer.
++            unsafe { device.destroy_buffer(buffer, None) };
++            return Err(format!("importing in memory type {index}: {error:?}"));
++        }
++    };
++    // SAFETY: a new buffer and a new import of at least its size.
++    match unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
++        Ok(()) => Ok((buffer, memory)),
++        Err(error) => {
++            // SAFETY: nothing used either.
++            unsafe {
++                device.destroy_buffer(buffer, None);
++                device.free_memory(memory, None);
++            }
++            Err(format!("vkBindBufferMemory: {error:?}"))
++        }
++    }
++}
++
++impl Hosting {
++    /// How `core`'s device imports such memory, tried: a buffer made, imported, bound and shown to
++    /// the CPU and the GPU in turn. Err: what kept it from one, in words.
++    pub(crate) fn of(core: &crate::device::Core) -> Result<Hosting, String> {
++        let (instance, device) = (core.instance.vk(), &core.device);
++        #[cfg(target_os = "android")]
++        let (name, loader) = (
++            ash::android::external_memory_android_hardware_buffer::NAME,
++            ash::android::external_memory_android_hardware_buffer::Device::new(instance, device),
++        );
++        #[cfg(not(target_os = "android"))]
++        let (name, loader) = (
++            ash::ext::external_memory_host::NAME,
++            ash::ext::external_memory_host::Device::new(instance, device),
++        );
++        if !core.enabled(name) {
++            return Err(format!("{} is not enabled", name.to_string_lossy()));
++        }
++        let info = vk::PhysicalDeviceExternalBufferInfo::default()
++            .usage(floor::BUFFER_USAGE)
++            .handle_type(HANDLE);
++        let mut answer = vk::ExternalBufferProperties::default();
++        // SAFETY: the instance's own physical device, of Vulkan 1.3.
++        unsafe {
++            instance.get_physical_device_external_buffer_properties(
++                core.physical,
++                &info,
++                &mut answer,
++            )
++        };
++        let can = answer.external_memory_properties.external_memory_features;
++        if !can.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
++            || can.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
++        {
++            return Err(format!("buffers import it as {:#x}", can.as_raw()));
++        }
++        // SAFETY: the instance's own physical device.
++        let types = unsafe { instance.get_physical_device_memory_properties(core.physical) };
++        let mut hosting = Hosting {
++            loader,
++            memory_type: 0,
++        };
++        let hosted = (hosting.make(PROBE_LEN)).map_err(|e| format!("making one: {e}"))?;
++        let listed = memory::import_requirements(core, PROBE_LEN, HANDLE);
++        if listed.size > hosted.size {
++            return Err(format!(
++                "a buffer needs {} bytes of the {} imported",
++                listed.size, hosted.size
++            ));
++        }
++        hosting.memory_type = memory_type(hosted.bits, listed.memory_type_bits, &types)
++            .ok_or_else(|| {
++                format!(
++                    "no memory type: the memory's {:#x}, the buffer's {:#x}",
++                    hosted.bits, listed.memory_type_bits
++                )
++            })?;
++        // SAFETY: the extension is enabled, and the driver imports the handle type.
++        let (buffer, imported) = unsafe { bound(device, &hosted, PROBE_LEN, hosting.memory_type) }?;
++        let of = vk::BufferDeviceAddressInfo::default().buffer(buffer);
++        // SAFETY: the buffer has device-address usage and is bound.
++        let address = unsafe { device.get_buffer_device_address(&of) };
++        let judged = match address.is_multiple_of(memory::BASE_ADDRESS) {
++            true => agrees(core, buffer, hosted.map),
++            false => Err((format!("a buffer's address is {address:#x}"), true)),
++        };
++        let idle = judged.as_ref().err().is_none_or(|&(_, idle)| idle);
++        if idle {
++            // SAFETY: the GPU is done with both, or never had them.
++            unsafe {
++                device.destroy_buffer(buffer, None);
++                device.free_memory(imported, None);
++            }
++        } else {
++            // The GPU may still write it: it stays for the process's life.
++            std::mem::forget(hosted);
++        }
++        judged.map_err(|(why, _)| why)?;
++        Ok(hosting)
++    }
++
++    pub(crate) fn memory_type(&self) -> u32 {
++        self.memory_type
++    }
++
++    /// New memory of `len` bytes, zeros, mapped. Err: out of host memory, whatever step failed.
++    #[cfg(not(target_os = "android"))]
++    pub(crate) fn make(&self, len: u64) -> Result<Hosted, Error> {
++        use std::os::fd::FromRawFd;
++        let bytes = usize::try_from(len).map_err(|_| out_of_memory("memfd_create"))?;
++        // SAFETY: a new file, whose descriptor is this function's.
++        let fd = unsafe {
++            let fd = libc::memfd_create(c"m2v-hosted".as_ptr(), libc::MFD_CLOEXEC);
++            if fd < 0 {
++                return Err(out_of_memory("memfd_create"));
++            }
++            OwnedFd::from_raw_fd(fd)
++        };
++        // SAFETY: a live descriptor.
++        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
++            return Err(out_of_memory("ftruncate"));
++        }
++        let map = map(&fd, bytes).ok_or_else(|| out_of_memory("mmap"))?;
++        let mut hosted = Hosted {
++            fd: Arc::new(fd),
++            map,
++            len: bytes,
++            size: len,
++            bits: 0,
++        };
++        let mut offered = vk::MemoryHostPointerPropertiesEXT::default();
++        // SAFETY: the extension is enabled, and the pointer is a live mapping.
++        unsafe {
++            (self.loader.fp().get_memory_host_pointer_properties_ext)(
++                self.loader.device(),
++                HANDLE,
++                map.as_ptr().cast_const().cast(),
++                &mut offered,
++            )
++        }
++        .result()
++        .map_err(Error::vulkan("vkGetMemoryHostPointerPropertiesEXT"))?;
++        hosted.bits = offered.memory_type_bits;
++        Ok(hosted)
++    }
++
++    /// New memory of `len` bytes, zeros, mapped. Err: out of host memory, whatever step failed.
++    #[cfg(target_os = "android")]
++    pub(crate) fn make(&self, len: u64) -> Result<Hosted, Error> {
++        let bytes = usize::try_from(len).map_err(|_| out_of_memory("AHardwareBuffer_allocate"))?;
++        let buffer =
++            android::Buffer::new(len).ok_or_else(|| out_of_memory("AHardwareBuffer_allocate"))?;
++        let mut offered = vk::AndroidHardwareBufferPropertiesANDROID::default();
++        // SAFETY: the extension is enabled, and the buffer is live.
++        unsafe { (self.loader).get_android_hardware_buffer_properties(buffer.raw(), &mut offered) }
++            .map_err(Error::vulkan("vkGetAndroidHardwareBufferPropertiesANDROID"))?;
++        let (size, bits) = (offered.allocation_size, offered.memory_type_bits);
++        if size < len {
++            return Err(out_of_memory("vkGetAndroidHardwareBufferPropertiesANDROID"));
++        }
++        let (fd, map) = (buffer.files().into_iter())
++            .filter(|fd| {
++                // SAFETY: a live descriptor of this function's; a dma-buf answers its size.
++                let end = unsafe { libc::lseek64(fd.as_raw_fd(), 0, libc::SEEK_END) };
++                end >= len as i64
++            })
++            .find_map(|fd| map(&fd, bytes).map(|at| (fd, at)))
++            .ok_or_else(|| out_of_memory("AHardwareBuffer_sendHandleToUnixSocket"))?;
++        Ok(Hosted {
++            fd: Arc::new(fd),
++            map,
++            len: bytes,
++            size,
++            bits,
++            buffer,
++        })
++    }
++}
++
++/// Whether the GPU sees what the CPU writes through `map`, the mapping behind `buffer`, and the
++/// CPU what the GPU writes, with the barriers of coherent memory alone: twice, as lines the CPU
++/// holds from the first time are what would hide the GPU's second writes. Err: which side did not,
++/// or the call that failed, and whether the GPU is done with the buffer.
++fn agrees(
++    core: &crate::device::Core,
++    buffer: vk::Buffer,
++    map: NonNull<u8>,
++) -> Result<(), (String, bool)> {
++    let device = &core.device;
++    let failed = |call: &'static str| move |e: vk::Result| (format!("{call}: {e:?}"), true);
++    // A buffer of the device's own Shared memory, which is coherent, to show the bytes in.
++    let info = vk::BufferCreateInfo::default()
++        .size(PROBE_LEN)
++        .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++    // Everything made below, freed at the end wherever the GPU is done.
++    let (mut plain, mut memory) = (vk::Buffer::null(), vk::DeviceMemory::null());
++    let (mut pool, mut fence) = (vk::CommandPool::null(), vk::Fence::null());
++    let mut run = || -> Result<(), (String, bool)> {
++        // SAFETY: the device is live, each create info valid, and each object used as it was made:
++        // the command buffer is recorded and submitted once at a time, its fence waited for before
++        // the next, and the mappings are of `PROBE_LEN` bytes, which no one else has.
++        unsafe {
++            plain = (device.create_buffer(&info, None)).map_err(failed("vkCreateBuffer"))?;
++            let needs = device.get_buffer_memory_requirements(plain);
++            let info = vk::MemoryAllocateInfo::default()
++                .allocation_size(needs.size)
++                .memory_type_index(core.memory_type(crate::MemoryClass::Shared));
++            memory = (device.allocate_memory(&info, None)).map_err(failed("vkAllocateMemory"))?;
++            (device.bind_buffer_memory(plain, memory, 0)).map_err(failed("vkBindBufferMemory"))?;
++            let shown = device
++                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
++                .map_err(failed("vkMapMemory"))?;
++            let info = vk::CommandPoolCreateInfo::default()
++                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
++                .queue_family_index(core.family);
++            pool =
++                (device.create_command_pool(&info, None)).map_err(failed("vkCreateCommandPool"))?;
++            let info = vk::CommandBufferAllocateInfo::default()
++                .command_pool(pool)
++                .command_buffer_count(1);
++            let commands = (device.allocate_command_buffers(&info))
++                .map_err(failed("vkAllocateCommandBuffers"))?;
++            fence = (device.create_fence(&vk::FenceCreateInfo::default(), None))
++                .map_err(failed("vkCreateFence"))?;
++            let copy = |from: vk::Buffer, to: vk::Buffer| -> Result<(), (String, bool)> {
++                let command = commands[0];
++                let info = vk::CommandBufferBeginInfo::default()
++                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
++                (device.begin_command_buffer(command, &info))
++                    .map_err(failed("vkBeginCommandBuffer"))?;
++                let barrier = |from: (_, _), to: (_, _)| {
++                    let barriers = [vk::MemoryBarrier2::default()
++                        .src_stage_mask(from.0)
++                        .src_access_mask(from.1)
++                        .dst_stage_mask(to.0)
++                        .dst_access_mask(to.1)];
++                    let all = vk::DependencyInfo::default().memory_barriers(&barriers);
++                    device.cmd_pipeline_barrier2(command, &all);
++                };
++                let host = |access| (vk::PipelineStageFlags2::HOST, access);
++                let gpu = |access| (vk::PipelineStageFlags2::ALL_TRANSFER, access);
++                barrier(
++                    host(vk::AccessFlags2::HOST_WRITE),
++                    gpu(vk::AccessFlags2::TRANSFER_READ),
++                );
++                let whole = [vk::BufferCopy::default().size(PROBE_LEN)];
++                device.cmd_copy_buffer(command, from, to, &whole);
++                barrier(
++                    gpu(vk::AccessFlags2::TRANSFER_WRITE),
++                    host(vk::AccessFlags2::HOST_READ),
++                );
++                (device.end_command_buffer(command)).map_err(failed("vkEndCommandBuffer"))?;
++                let commands = [command];
++                let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
++                {
++                    let queue = crate::device::lock(&core.queue);
++                    (device.queue_submit(*queue, &submit, fence))
++                        .map_err(failed("vkQueueSubmit"))?;
++                }
++                (device.wait_for_fences(&[fence], true, PROBE_WAIT_NANOS))
++                    .map_err(|e| (format!("vkWaitForFences: {e:?}"), false))?;
++                (device.reset_fences(&[fence])).map_err(failed("vkResetFences"))
++            };
++            let words = PROBE_LEN as usize / size_of::<u64>();
++            let ours = map.as_ptr().cast::<u64>();
++            let theirs = shown.cast::<u64>();
++            let mark = |round: u64, word: usize| {
++                (round << 56 | word as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
++            };
++            let write = |at: *mut u64, round: u64| {
++                (0..words).for_each(|word| at.add(word).write_volatile(mark(round, word)));
++            };
++            let differ = |at: *mut u64, round: u64| {
++                crate::readback::differing(at, words, |word| mark(round, word))
++            };
++            for round in [1, 3] {
++                write(ours, round);
++                copy(buffer, plain)?;
++                let missed = differ(theirs, round);
++                if missed != 0 {
++                    let why = format!("the GPU missed {missed} of {words} words the CPU wrote");
++                    return Err((why, true));
++                }
++                write(theirs, round + 1);
++                copy(plain, buffer)?;
++                let missed = differ(ours, round + 1);
++                if missed != 0 {
++                    let why = format!("the CPU missed {missed} of {words} words the GPU wrote");
++                    return Err((why, true));
++                }
++            }
++        }
++        Ok(())
++    };
++    let judged = run();
++    if judged.as_ref().err().is_none_or(|&(_, idle)| idle) {
++        // SAFETY: the GPU is done with each, and a null one is let be.
++        unsafe {
++            device.destroy_fence(fence, None);
++            device.destroy_command_pool(pool, None);
++            device.destroy_buffer(plain, None);
++            device.free_memory(memory, None);
++        }
++    }
++    judged
++}
++
++#[cfg(target_os = "android")]
++mod android {
++    use ash::vk;
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++    use std::ptr::NonNull;
++
++    /// `AHardwareBuffer_Desc` of the NDK's `android/hardware_buffer.h`.
++    #[repr(C)]
++    struct Desc {
++        width: u32,
++        height: u32,
++        layers: u32,
++        format: u32,
++        usage: u64,
++        stride: u32,
++        rfu0: u32,
++        rfu1: u64,
++    }
++
++    /// `AHARDWAREBUFFER_FORMAT_BLOB`: `width` bytes.
++    const BLOB: u32 = 0x21;
++    /// `AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN`, `_CPU_WRITE_OFTEN` and `_GPU_DATA_BUFFER`.
++    const USAGE: u64 = 3 | 3 << 4 | 1 << 24;
++
++    #[link(name = "android")]
++    unsafe extern "C" {
++        fn AHardwareBuffer_allocate(desc: *const Desc, out: *mut *mut vk::AHardwareBuffer) -> i32;
++        fn AHardwareBuffer_release(buffer: *mut vk::AHardwareBuffer);
++        fn AHardwareBuffer_sendHandleToUnixSocket(
++            buffer: *const vk::AHardwareBuffer,
++            socket: i32,
++        ) -> i32;
++    }
++
++    /// A hardware buffer of bytes, one reference of it.
++    pub(super) struct Buffer(NonNull<vk::AHardwareBuffer>);
++
++    impl Drop for Buffer {
++        fn drop(&mut self) {
++            // SAFETY: the reference is this value's own.
++            unsafe { AHardwareBuffer_release(self.0.as_ptr()) };
++        }
++    }
++
++    impl Buffer {
++        pub(super) fn new(len: u64) -> Option<Buffer> {
++            let desc = Desc {
++                width: u32::try_from(len).ok()?,
++                height: 1,
++                layers: 1,
++                format: BLOB,
++                usage: USAGE,
++                stride: 0,
++                rfu0: 0,
++                rfu1: 0,
++            };
++            let mut buffer = std::ptr::null_mut();
++            // SAFETY: a whole descriptor and a place for the answer.
++            match unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) } {
++                0 => NonNull::new(buffer).map(Buffer),
++                _ => None,
++            }
++        }
++
++        pub(super) fn raw(&self) -> *mut vk::AHardwareBuffer {
++            self.0.as_ptr()
++        }
++
++        /// The files the buffer is made of, in its handle's order: its memory's first, and what
++        /// else the phone's allocator keeps of it. Empty where the buffer was not sent.
++        pub(super) fn files(&self) -> Vec<OwnedFd> {
++            let mut ends = [-1i32; 2];
++            // SAFETY: a place for two descriptors, this function's from here.
++            let ends = unsafe {
++                let kind = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
++                if libc::socketpair(libc::AF_UNIX, kind, 0, ends.as_mut_ptr()) != 0 {
++                    return Vec::new();
++                }
++                ends.map(|end| OwnedFd::from_raw_fd(end))
++            };
++            // SAFETY: the buffer and the socket are live. One datagram fits a socket's buffer, so
++            // the send does not wait for the receive below.
++            if unsafe {
++                AHardwareBuffer_sendHandleToUnixSocket(self.0.as_ptr(), ends[0].as_raw_fd())
++            } != 0
++            {
++                return Vec::new();
++            }
++            let mut files = Vec::new();
++            let mut bytes = [0u8; 4096];
++            // Room for the most descriptors Linux passes at once (253), aligned as `cmsghdr` is.
++            let mut control = [0u64; 160];
++            let mut part = libc::iovec {
++                iov_base: bytes.as_mut_ptr().cast(),
++                iov_len: bytes.len(),
++            };
++            // SAFETY: the message names the buffers above for the call, and each header read lies in
++            // what the kernel wrote; every descriptor in it is new and this process's.
++            unsafe {
++                let mut message: libc::msghdr = std::mem::zeroed();
++                message.msg_iov = &mut part;
++                message.msg_iovlen = 1;
++                message.msg_control = control.as_mut_ptr().cast();
++                message.msg_controllen = size_of_val(&control) as _;
++                let flags = libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT;
++                if libc::recvmsg(ends[1].as_raw_fd(), &mut message, flags) < 0 {
++                    return files;
++                }
++                let mut header = libc::CMSG_FIRSTHDR(&message);
++                while !header.is_null() {
++                    let is = &*header;
++                    if is.cmsg_level == libc::SOL_SOCKET && is.cmsg_type == libc::SCM_RIGHTS {
++                        let held = is.cmsg_len as usize - libc::CMSG_LEN(0) as usize;
++                        let first = libc::CMSG_DATA(header).cast::<i32>();
++                        let mut sent = vec![-1i32; held / size_of::<i32>()];
++                        first.copy_to_nonoverlapping(sent.as_mut_ptr(), sent.len());
++                        files.extend(sent.into_iter().map(|fd| OwnedFd::from_raw_fd(fd)));
++                    }
++                    header = libc::CMSG_NXTHDR(&message, header);
++                }
++            }
++            files
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 1870cabd23818037fdfe31e35ec94efe4c96eb9a..f8fc779d8a4a9b82994e03f21992134763c1f340 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -49,6 +49,8 @@ mod function_table;
+ mod handed;
+ mod hazard;
+ mod host_bytes;
++#[cfg(any(target_os = "android", target_os = "linux"))]
++mod hosted;
+ mod import;
+ mod indirect;
+ mod instance;
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 257913d9d9bb7945b64b54f46d8217dd5e48b85c..15a70765efe28037787130311c2e84e871fab3fb 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1088,6 +1088,10 @@ struct Allocation {
+     /// allocation and closed when the allocation is freed.
+     #[cfg(unix)]
+     dmabuf: Option<Arc<std::os::fd::OwnedFd>>,
++    /// The memory itself, where it was made outside Vulkan and imported ([`crate::hosted`]):
++    /// `mapping` is its own mapping, and it goes once the allocation is freed.
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    hosted: Option<crate::hosted::Hosted>,
+     device_local: bool,
+     memory_type: u32,
+     exported_dmabuf: bool,
+@@ -2781,6 +2785,8 @@ impl Pool {
+                 mapping: None,
+                 #[cfg(unix)]
+                 dmabuf: None,
++                #[cfg(any(target_os = "android", target_os = "linux"))]
++                hosted: None,
+                 device_local: true,
+                 memory_type: 0,
+                 exported_dmabuf: false,
+@@ -4798,8 +4804,20 @@ fn make_allocation(
+         true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
+         false => Default::default(),
+     };
+-    let mut external_buf = vk::ExternalMemoryBufferCreateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    // The memory, where this device's is made outside Vulkan.
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    let hosted = match core.exports.hosts() {
++        Some(hosting) if export_dmabuf => Some(hosting.make(len)?),
++        _ => None,
++    };
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    let handle = match hosted {
++        Some(_) => crate::hosted::HANDLE,
++        None => vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
++    };
++    #[cfg(not(any(target_os = "android", target_os = "linux")))]
++    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
++    let mut external_buf = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+     let mut export_mem = vk::ExportMemoryAllocateInfo::default()
+         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+     let mut info = vk::BufferCreateInfo::default()
+@@ -4824,14 +4842,38 @@ fn make_allocation(
+     let mut export_flags = payload_flags();
+     let memory_type_index = export_dmabuf_mt.unwrap_or_else(|| core.memory_type(class));
+     let bits = requirements.memory_type_bits;
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    if let Some(hosted) = &hosted {
++        if !hosted.takes(memory_type_index)
++            || bits & (1 << memory_type_index) == 0
++            || requirements.size > hosted.size
++        {
++            // SAFETY: the buffer is unused.
++            unsafe { device.destroy_buffer(buffer, None) };
++            return Err(Error::Vulkan {
++                call: "vkAllocateMemory",
++                result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
++            });
++        }
++    }
+     // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
+     // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
+     let alloc_result = if export_dmabuf {
+         let allocate_info = vk::MemoryAllocateInfo::default()
+             .allocation_size(requirements.size.max(len))
+             .memory_type_index(memory_type_index)
+-            .push_next(&mut export_flags)
+-            .push_next(&mut export_mem);
++            .push_next(&mut export_flags);
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        let mut import = hosted.as_ref().map(crate::hosted::Hosted::import);
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        let allocate_info = match (&hosted, &mut import) {
++            (Some(hosted), Some(import)) => {
++                (allocate_info.allocation_size(hosted.size)).push_next(import)
++            }
++            _ => allocate_info.push_next(&mut export_mem),
++        };
++        #[cfg(not(any(target_os = "android", target_os = "linux")))]
++        let allocate_info = allocate_info.push_next(&mut export_mem);
+         unsafe { allocate_spilling(core, class, bits, &allocate_info, len, site) }
+     } else {
+         let mut allocate_info = vk::MemoryAllocateInfo::default()
+@@ -4862,6 +4904,8 @@ fn make_allocation(
+         mapping: None,
+         #[cfg(unix)]
+         dmabuf: None,
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        hosted,
+         device_local: !spilled && core.device_local & (1 << memory_type_index) != 0,
+         memory_type: memory_type_index,
+         exported_dmabuf: export_dmabuf,
+@@ -4932,6 +4976,12 @@ fn make_allocation(
+         free_allocation(core, allocation);
+         return Err(Error::Limit(Limit::AllocationAddress { class, address }));
+     }
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    if let Some(hosted) = &allocation.hosted {
++        allocation.mapping = Some(Mapping(hosted.map()));
++        allocation.dmabuf = Some(hosted.fd());
++        return Ok(allocation);
++    }
+     if class == MemoryClass::Shared {
+         // SAFETY: the memory type is host-visible, and the memory is not mapped.
+         let mapped = unsafe {
+@@ -5976,6 +6026,8 @@ mod dmabuf_fit_tests {
+             len: ALLOCATION_LEN,
+             mapping: None,
+             dmabuf,
++            #[cfg(any(target_os = "android", target_os = "linux"))]
++            hosted: None,
+             device_local: true,
+             memory_type: 4,
+             exported_dmabuf,
+@@ -6002,7 +6054,9 @@ mod dmabuf_fit_tests {
+         // Allocation 2: flagged exported_dmabuf but missing its fd (transient export failure).
+         state.push(dummy_alloc(2, true, None));
+         // Neither can serve a need_dmabuf take.
+-        assert!(state.fit(MemoryClass::Shared, 64 << 10, 64 << 10, false, true).is_none());
++        assert!(state
++            .fit(MemoryClass::Shared, 64 << 10, 64 << 10, false, true)
++            .is_none());
+ 
+         // Allocation 3: valid exported dma-buf fd.
+         let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+@@ -6044,6 +6098,8 @@ mod dmabuf_fit_tests {
+                 len: PRIVATE_ALLOCATION_LEN,
+                 mapping: None,
+                 dmabuf: None,
++                #[cfg(any(target_os = "android", target_os = "linux"))]
++                hosted: None,
+                 device_local: true,
+                 memory_type: 0,
+                 exported_dmabuf: false,
+@@ -6082,7 +6138,10 @@ mod dmabuf_fit_tests {
+         // Pass::Short reclaims the second idle unit (keeping 1 reserve), after which Pass::Short
+         // finds nothing else to free and pending short-pass suppression avoids re-replenishing.
+         let (reclaim, kept_bytes) = state.aging(MemoryClass::Private, Pass::Short);
+-        assert_eq!(reclaim.map(|(_, m)| m), Some(vk::DeviceMemory::from_raw(10)));
++        assert_eq!(
++            reclaim.map(|(_, m)| m),
++            Some(vk::DeviceMemory::from_raw(10))
++        );
+         assert_eq!(kept_bytes, PRIVATE_ALLOCATION_LEN);
+         state.take_out(MemoryClass::Private, vk::DeviceMemory::from_raw(10));
+         assert_eq!(
+diff --git a/crates/metal2vulkan-runtime/src/readback.rs b/crates/metal2vulkan-runtime/src/readback.rs
+index 727d3c5550db76d6a04cd77f4ea29820c63a997d..9b0c2e20667bf56a3d3dee8a11a9a6b8e642c835 100644
+--- a/crates/metal2vulkan-runtime/src/readback.rs
++++ b/crates/metal2vulkan-runtime/src/readback.rs
+@@ -70,3 +70,26 @@ pub(crate) unsafe fn texels(
+         };
+     }
+ }
++
++/// How many of the `words` words at `at` are not what `expected` says of each, for the probe of
++/// memory made outside Vulkan (`crate::hosted`): what the CPU sees of the GPU's copy.
++///
++/// Bound: the words only decide whether the device's Shared pool allocations are such memory, once,
++/// from buffers no guest has an address of; a wrong one keeps them the driver's own. The read does
++/// not wait.
++///
++/// # Safety
++///
++/// `at` maps `words` words, and the GPU's writes of them completed and are visible to the host.
++#[cfg(any(target_os = "android", target_os = "linux"))]
++pub(crate) unsafe fn differing(
++    at: *const u64,
++    words: usize,
++    expected: impl Fn(usize) -> u64,
++) -> usize {
++    // SAFETY: by the caller.
++    let read = |word| unsafe { at.add(word).read_volatile() };
++    (0..words)
++        .filter(|&word| read(word) != expected(word))
++        .count()
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/hosted.rs b/crates/metal2vulkan-runtime/src/tests/hosted.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..daa5d7c08bf00a22f26e8f4504ce15b841fa925d
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/hosted.rs
+@@ -0,0 +1,102 @@
++//! Shared pool blocks in memory made outside Vulkan and imported, on every device of the cfg's
++//! kind that imports host memory: the way is found once and said in words; every Shared block then
++//! carries its file; what another mapping of the file holds is what the block's own mapping and
++//! the GPU read, and what the GPU writes is what that mapping shows; two blocks of one allocation
++//! share its file at their own offsets; and a consumer that does not opt in keeps blocks with none.
++
++#[cfg(all(target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
++mod on_device {
++    use crate::tests::command::on_device::{each_device, finished};
++    use crate::tests::labels::Label;
++    use crate::{Block, Buffer, Device, MemoryClass};
++    use std::os::fd::AsRawFd;
++
++    const LEN: u64 = 256 << 10;
++
++    /// Another mapping of `block`'s bytes, as another process has.
++    struct Other(*mut u8, usize);
++
++    impl Other {
++        fn of(block: &Block, len: usize) -> Other {
++            let (fd, at) = block.dmabuf().expect("the block's file");
++            // SAFETY: a new shared mapping of a live file.
++            let map = unsafe {
++                let both = libc::PROT_READ | libc::PROT_WRITE;
++                let at = at as libc::off_t;
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    len,
++                    both,
++                    libc::MAP_SHARED,
++                    fd.as_raw_fd(),
++                    at,
++                )
++            };
++            assert_ne!(map, libc::MAP_FAILED);
++            Other(map.cast(), len)
++        }
++
++        #[allow(clippy::mut_from_ref)]
++        fn bytes(&self) -> &mut [u8] {
++            // SAFETY: the mapping lives as long as `self`, and the GPU is done where it is read.
++            unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
++        }
++    }
++
++    impl Drop for Other {
++        fn drop(&mut self) {
++            // SAFETY: this value's own mapping.
++            unsafe { libc::munmap(self.0.cast(), self.1) };
++        }
++    }
++
++    fn buffer(device: &Device, class: MemoryClass) -> (Block, Buffer) {
++        let block = device.take_block(class, LEN).unwrap();
++        let buffer = device.new_buffer(block.id, 0, LEN, None).unwrap();
++        (block, buffer)
++    }
++
++    #[test]
++    fn shared_blocks_of_hosted_memory_are_one_with_their_files() {
++        each_device(Label::HostedBlocks, |name, _, device| {
++            let report = device.shared_dmabuf_report();
++            assert!(report.contains("no dma-buf export"), "{report}");
++            assert_eq!(report, device.shared_dmabuf_report());
++            if !device.exports_shared_dmabuf() {
++                eprintln!("{report}");
++                return;
++            }
++            assert!(
++                report.contains("imported from the host's own memory"),
++                "{report}"
++            );
++            // Not opted in: the driver's own memory, with no file.
++            let (plain, _) = buffer(&device, MemoryClass::Shared);
++            assert!(plain.dmabuf().is_none());
++            assert!(device.enable_shared_dmabuf());
++
++            let (from, from_buffer) = buffer(&device, MemoryClass::Shared);
++            let (to, to_buffer) = buffer(&device, MemoryClass::Shared);
++            let (_far, far_buffer) = buffer(&device, MemoryClass::Private);
++            let ((a, at), (b, bt)) = (from.dmabuf().unwrap(), to.dmabuf().unwrap());
++            assert!(a.as_raw_fd() != b.as_raw_fd() || at.abs_diff(bt) >= LEN);
++            let (theirs, shown) = (Other::of(&from, LEN as usize), Other::of(&to, LEN as usize));
++            for round in 0..3u8 {
++                for (i, byte) in theirs.bytes().iter_mut().enumerate() {
++                    *byte = (i as u8).wrapping_mul(31).wrapping_add(round);
++                }
++                let queue = device.new_command_queue(4).unwrap();
++                let commands = queue.command_buffer().unwrap();
++                let mut blit = commands.blit_command_encoder().unwrap();
++                blit.copy_from_buffer_to_buffer(&from_buffer, 0, &far_buffer, 0, LEN)
++                    .unwrap();
++                blit.copy_from_buffer_to_buffer(&far_buffer, 0, &to_buffer, 0, LEN)
++                    .unwrap();
++                blit.end_encoding();
++                commands.commit().unwrap();
++                finished(name, &commands);
++                assert!(shown.bytes() == theirs.bytes(), "round {round}");
++            }
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c70ee5d60edb84b9ffeb8a8a0c7b53b874ce6353..f9cf79042bcba6603ad3ff35f07aafd4b431e1e9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -695,6 +695,7 @@ labels! {
+     HostLimitNone = "host_limit_none",
+     HostLimitShared = "host_limit_shared",
+     HostLimitSpill = "host_limit_spill",
++    HostedBlocks = "hosted_blocks",
+     HostMake = "host_make",
+     HostShortBuffer = "host_short_buffer",
+     IcbCaches = "icb_caches",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index f0dda1308830912d1d13637e4db69935af0d97a3..afc754796b7b0e3dc924ad8bacdb9bf2de2b7950 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -103,6 +103,7 @@ mod held_loop_reads;
+ mod host_in_place;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod host_limit;
++mod hosted;
+ mod idle;
+ mod image_reads;
+ mod imageblock;
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+index 7c767d869168eb10d09da6c4f42e515ff9245d61..dc539bacd924182c642392e39566f5215560bab9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+@@ -149,6 +149,8 @@ const WRITES: &[(&str, &str, Ordered)] = &[
+     ("contents.rs", "import_samples", Ordered::Caller),
+     ("contents.rs", "record_contents", Ordered::Caller),
+     ("tiled.rs", "record", Ordered::Caller),
++    // A submission of its own, waited for before the next, on no command buffer of the queue's.
++    ("hosted.rs", "agrees", Ordered::Caller),
+ ];
+ 
+ /// Every function of the runtime that ends a pass's rendering, by its file, and what its body

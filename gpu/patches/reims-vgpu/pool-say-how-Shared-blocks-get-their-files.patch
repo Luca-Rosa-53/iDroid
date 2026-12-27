@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 20:54:49 +0000
+Subject: [PATCH] pool: say how Shared blocks get their files
+
+A device with no way to give another process a Shared block has no pool,
+and its guest's buffers are copied both ways at every commit. The log
+said only that it was so. Say which way the runtime took, the driver's
+own export or imported memory of the host's, or why there is none.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/reims-vgpu/src/graphics.rs       | 5 +++++
+ crates/reims-vgpu/src/pool.rs           | 6 ++++++
+ crates/reims-vgpu/src/pool/rt_blocks.rs | 4 ++++
+ 3 files changed, 15 insertions(+)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index db1bfb2a02cc84853856372f8842330bf6e33144..340e86296879a3eaceadd3c65a851f43309f1227 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1083,6 +1083,11 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             let block_source = platform.block_source(&gpu_device);
+             // The guest's Shared pool, its blocks the source's. Its range is what the GPU's
+             // memory heaps hold, at most the guest's RAM, of the addresses the host can give.
++            if let (Some((_, host)), Some(source)) = (&pool_host, &block_source)
++                && host.add_fd.is_some()
++            {
++                log::info!("pool: files of Shared blocks: {}", source.shared_dmabuf_report());
++            }
+             let shared_pool = match pool_host {
+                 Some((_, host))
+                     if host.add_fd.is_some()
+diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
+index 5a3de13e14a66bfe7412454231bb31093ae0465f..bb7b7eb974b7db7486bcaa184da58a7275ee4c76 100644
+--- a/crates/reims-vgpu/src/pool.rs
++++ b/crates/reims-vgpu/src/pool.rs
+@@ -484,6 +484,12 @@ pub trait BlockSource: Send + Sync {
+         false
+     }
+ 
++    /// How this source's Shared blocks get such a file, or why they have none, in words for the
++    /// log.
++    fn shared_dmabuf_report(&self) -> String {
++        "the source gives none".to_owned()
++    }
++
+     /// Opts this source into exporting Shared pool blocks as `DMA_BUF` fds when supported,
+     /// returning whether export is enabled.
+     fn enable_shared_dmabuf(&self) -> bool {
+diff --git a/crates/reims-vgpu/src/pool/rt_blocks.rs b/crates/reims-vgpu/src/pool/rt_blocks.rs
+index 24a4fa0270bc76db6b9b2b4140ccfa70db736dc0..39132c1b25c1c92ba1112598acd07817b5c15ed8 100644
+--- a/crates/reims-vgpu/src/pool/rt_blocks.rs
++++ b/crates/reims-vgpu/src/pool/rt_blocks.rs
+@@ -231,6 +231,10 @@ impl BlockSource for RtBlocks {
+         self.device.rt().exports_shared_dmabuf()
+     }
+ 
++    fn shared_dmabuf_report(&self) -> String {
++        self.device.rt().shared_dmabuf_report()
++    }
++
+     fn enable_shared_dmabuf(&self) -> bool {
+         self.device.rt().enable_shared_dmabuf()
+     }
