@@ -1,0 +1,681 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 22:58:01 +0000
+Subject: [PATCH] Runtime: export Shared pool blocks as opaque fds where
+ nothing else gives files
+
+A driver that exports no DMA_BUF and whose imports of memory made outside
+Vulkan fail the probe still had no Shared pool blocks another process
+could map. Such a driver may export its own memory as an opaque fd, which
+on Android and Linux is the file behind the memory: Qualcomm's own for the
+Adreno 750 lists it, for dedicated allocations alone.
+
+Vulkan says nothing of mapping an opaque fd, so ask the device, last: the
+driver's own mapping and the file's must show each other's writes, and the
+file's and the GPU theirs, as the import's probe asks. Where in the file
+the memory starts is the driver's too (Mesa's software driver keeps a page
+of its own before it), so look for it, in each allocation as it is made.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |   5 +-
+ crates/metal2vulkan-runtime/src/export.rs     |  49 +++-
+ crates/metal2vulkan-runtime/src/hosted.rs     | 218 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/memory.rs     |  60 +++--
+ .../metal2vulkan-runtime/src/tests/hosted.rs  |  87 ++++---
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ 6 files changed, 354 insertions(+), 66 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 6188df1bb80f7126b22b5329ab09f0e3facbbe01..1e63f83ec4c34af2cf3f39b06a4ef9216b0deb6b 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1821,8 +1821,9 @@ impl Device {
+ 
+     /// No Metal counterpart: how `MemoryClass::Shared` pool allocations get a file other processes
+     /// map, in words, for a consumer's log: exported by the driver, or, where it exports no
+-    /// `DMA_BUF`, made outside Vulkan (an Android hardware buffer of bytes) and imported, once the
+-    /// GPU and the CPU have shown each other's writes in one; or why there is no such way.
++    /// `DMA_BUF`, made outside Vulkan (an Android hardware buffer of bytes) and imported, or
++    /// exported as an opaque fd that maps, once the GPU and the CPU have shown each other's writes in
++    /// one; or why there is no such way.
+     pub fn shared_dmabuf_report(&self) -> String {
+         let core = &self.shared.core;
+         core.exports.find_shared(core)
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index bfc8632c1b87765808c4214a02cb9da7d0c64042..a4762c45848c96dfa6cf462459035e40314ac7f4 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -115,6 +115,13 @@ pub(crate) struct Exports {
+     /// ([`Exports::find_shared`]), as it takes the GPU's own answer.
+     #[cfg(any(target_os = "android", target_os = "linux"))]
+     hosting: std::sync::OnceLock<Result<crate::hosted::Hosting, String>>,
++    /// Where that gives none either: the driver's own memory, exported as an opaque fd that maps, or
++    /// why not. Found with it.
++    #[cfg(any(target_os = "android", target_os = "linux"))]
++    exporting: std::sync::OnceLock<Result<crate::hosted::Exporting, String>>,
++    /// For the device tests: no memory made outside Vulkan, as on a driver that refuses it.
++    #[cfg(all(test, target_os = "linux"))]
++    pub(crate) hosts_none: AtomicBool,
+     /// Whether `VK_EXT_queue_family_foreign` is enabled, which a dma-buf's export needs.
+     pub(crate) foreign: bool,
+     /// Whether `VK_EXT_image_drm_format_modifier` is enabled, which a dma-buf's surface in place
+@@ -215,6 +222,10 @@ impl Exports {
+             shared_dmabuf_enabled: AtomicBool::new(false),
+             #[cfg(any(target_os = "android", target_os = "linux"))]
+             hosting: std::sync::OnceLock::new(),
++            #[cfg(any(target_os = "android", target_os = "linux"))]
++            exporting: std::sync::OnceLock::new(),
++            #[cfg(all(test, target_os = "linux"))]
++            hosts_none: AtomicBool::new(false),
+             foreign: enabled(ash::ext::queue_family_foreign::NAME),
+             modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
+             #[cfg(unix)]
+@@ -254,18 +265,25 @@ impl Exports {
+ 
+     /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF`.
+     pub(crate) fn shared_dmabuf(&self) -> bool {
+-        self.shared_dmabuf_memory_type.is_some() || self.hosts().is_some()
++        self.shared_dmabuf_memory_type.is_some()
++            || self.hosts().is_some()
++            || self.opaque_memory_type().is_some()
+     }
+ 
+     /// Looks for a way to give Shared pool allocations a file other processes map, once: the
+-    /// driver's own export where the startup probe found it, else memory made outside Vulkan.
+-    /// The way found, in words, or why there is none.
++    /// driver's own export where the startup probe found it, else memory made outside Vulkan, else
++    /// the driver's own exported as an opaque fd that maps. The way found, in words, with why each
++    /// way before it is none, or why there is none.
+     pub(crate) fn find_shared(&self, core: &crate::device::Core) -> String {
+         if let Some(index) = self.shared_dmabuf_memory_type {
+             return format!("exported as dma-bufs in memory type {index}");
+         }
+         #[cfg(any(target_os = "android", target_os = "linux"))]
+         let found = match self.hosting.get_or_init(|| {
++            #[cfg(all(test, target_os = "linux"))]
++            if self.hosts_none.load(Ordering::Acquire) {
++                return Err("the test's".to_owned());
++            }
+             // As the export's probe asks: a consumer of Shared memory that is not coherent keeps
+             // the copies it makes for it.
+             match core.shared_coherent() {
+@@ -277,7 +295,19 @@ impl Exports {
+                 "no dma-buf export; imported from the host's own memory in memory type {}",
+                 hosting.memory_type()
+             ),
+-            Err(why) => format!("no dma-buf export, and none of the host's own memory: {why}"),
++            Err(why) => {
++                let none = format!("no dma-buf export, and none of the host's own memory: {why}");
++                match self.exporting.get_or_init(|| match core.shared_coherent() {
++                    true => crate::hosted::Exporting::of(core),
++                    false => Err("the device's Shared memory is not coherent".to_owned()),
++                }) {
++                    Ok(exporting) => format!(
++                        "{none}; exported as opaque fds that map, in memory type {}",
++                        exporting.memory_type()
++                    ),
++                    Err(why) => format!("{none}; and no opaque fd that maps: {why}"),
++                }
++            }
+         };
+         #[cfg(not(any(target_os = "android", target_os = "linux")))]
+         let found = {
+@@ -298,6 +328,15 @@ impl Exports {
+         None
+     }
+ 
++    /// The memory type of Shared pool allocations exported as opaque fds that map, where they are.
++    pub(crate) fn opaque_memory_type(&self) -> Option<u32> {
++        #[cfg(any(target_os = "android", target_os = "linux"))]
++        if let Some(Ok(exporting)) = self.exporting.get() {
++            return Some(exporting.memory_type());
++        }
++        None
++    }
++
+     /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds.
+     /// Returns `true` when the startup probe passed and exporting is now enabled.
+     pub(crate) fn enable_shared_dmabuf(&self) -> bool {
+@@ -318,7 +357,7 @@ impl Exports {
+         if let Some(hosting) = self.hosts() {
+             return Some(hosting.memory_type());
+         }
+-        self.shared_dmabuf_memory_type
++        (self.shared_dmabuf_memory_type).or_else(|| self.opaque_memory_type())
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/hosted.rs b/crates/metal2vulkan-runtime/src/hosted.rs
+index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..d7d273b251d84b2dbb14bed88594573e669488ee 100644
+--- a/crates/metal2vulkan-runtime/src/hosted.rs
++++ b/crates/metal2vulkan-runtime/src/hosted.rs
+@@ -16,6 +16,11 @@
+ //! through the mapping, and into one whose lines the CPU has just read ([`agrees`]). A device
+ //! that fails is one with no such blocks, and why is in
+ //! [`Device::shared_dmabuf_report`](crate::Device::shared_dmabuf_report).
++//!
++//! Where no such memory is found, one way is left: the driver's own memory, exported as an opaque
++//! fd ([`Exporting`]). Vulkan says nothing of what that fd is, so nothing of mapping it: on Android
++//! and Linux drivers give the file behind the memory. The device is asked the same of a mapping of
++//! it, and whether the driver's own mapping and that one are of the same bytes.
+ 
+ use crate::error::Error;
+ use crate::floor;
+@@ -113,8 +118,9 @@ impl Hosted {
+     }
+ }
+ 
+-/// The first `len` bytes of `fd`, mapped to read and write, shared.
+-fn map(fd: &OwnedFd, len: usize) -> Option<NonNull<u8>> {
++/// The `len` bytes of `fd` from its byte `from`, a multiple of the host's page, mapped to read and
++/// write, shared.
++fn map(fd: &OwnedFd, from: u64, len: usize) -> Option<NonNull<u8>> {
+     // SAFETY: a new mapping of a file, at an address the kernel picks.
+     let at = unsafe {
+         libc::mmap(
+@@ -123,7 +129,7 @@ fn map(fd: &OwnedFd, len: usize) -> Option<NonNull<u8>> {
+             libc::PROT_READ | libc::PROT_WRITE,
+             libc::MAP_SHARED,
+             fd.as_raw_fd(),
+-            0,
++            libc::off_t::try_from(from).ok()?,
+         )
+     };
+     match at == libc::MAP_FAILED {
+@@ -355,7 +361,7 @@ impl Hosting {
+         if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
+             return Err(out_of_memory("ftruncate"));
+         }
+-        let map = map(&fd, bytes).ok_or_else(|| out_of_memory("mmap"))?;
++        let map = map(&fd, 0, bytes).ok_or_else(|| out_of_memory("mmap"))?;
+         let mut hosted = Hosted {
+             fd: Arc::new(fd),
+             map,
+@@ -399,7 +405,7 @@ impl Hosting {
+                 let end = unsafe { libc::lseek64(fd.as_raw_fd(), 0, libc::SEEK_END) };
+                 end >= len as i64
+             })
+-            .find_map(|fd| map(&fd, bytes).map(|at| (fd, at)))
++            .find_map(|fd| map(&fd, 0, bytes).map(|at| (fd, at)))
+             .ok_or_else(|| out_of_memory("AHardwareBuffer_sendHandleToUnixSocket"))?;
+         Ok(Hosted {
+             fd: Arc::new(fd),
+@@ -412,6 +418,205 @@ impl Hosting {
+     }
+ }
+ 
++/// The driver's own memory, whose opaque fd another process maps: one buffer's each, dedicated to
++/// it, as a driver may export no other (Qualcomm's own for the Adreno 750).
++pub(crate) struct Exporting {
++    /// The memory type every allocation is made in, which is host-visible and coherent.
++    memory_type: u32,
++}
++
++impl Exporting {
++    pub(crate) fn memory_type(&self) -> u32 {
++        self.memory_type
++    }
++
++    /// Whether `core`'s device exports such memory, tried: a buffer's made, exported, mapped by its
++    /// fd, and shown to the CPU and the GPU in turn. Err: what kept the device from it, in words.
++    pub(crate) fn of(core: &crate::device::Core) -> Result<Exporting, String> {
++        const OPAQUE: vk::ExternalMemoryHandleTypeFlags =
++            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
++        use vk::MemoryPropertyFlags as Is;
++        let device = &core.device;
++        if !core.exports.offers(crate::ExportHandle::OpaqueFd) {
++            return Err("no opaque fd is exported".to_owned());
++        }
++        let failed = |call: &'static str| move |e: vk::Result| format!("{call}: {e:?}");
++        // SAFETY: the instance's own physical device.
++        let types =
++            unsafe { (core.instance.vk()).get_physical_device_memory_properties(core.physical) };
++        let (mut buffer, mut memory) = (vk::Buffer::null(), vk::DeviceMemory::null());
++        let mut mapped = None;
++        let mut run = || -> Result<u32, (String, bool)> {
++            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(OPAQUE);
++            let info = vk::BufferCreateInfo::default()
++                .push_next(&mut external)
++                .size(PROBE_LEN)
++                .usage(floor::BUFFER_USAGE)
++                .sharing_mode(vk::SharingMode::EXCLUSIVE);
++            let on = |call| move |e| (failed(call)(e), true);
++            // SAFETY: the device is live and exports the handle for these usages; each object is
++            // used as it was made, and bound once.
++            unsafe {
++                buffer = (device.create_buffer(&info, None)).map_err(on("vkCreateBuffer"))?;
++                let needs = device.get_buffer_memory_requirements(buffer);
++                let ours = core.memory_type(crate::MemoryClass::Shared);
++                let index = match needs.memory_type_bits & (1 << ours) != 0 {
++                    true => Some(ours),
++                    false => memory_type(needs.memory_type_bits, u32::MAX, &types),
++                };
++                let coherent = Is::HOST_VISIBLE | Is::HOST_COHERENT;
++                let index = index
++                    .filter(|&at| {
++                        types.memory_types[at as usize]
++                            .property_flags
++                            .contains(coherent)
++                    })
++                    .ok_or_else(|| {
++                        let bits = needs.memory_type_bits;
++                        (format!("no coherent memory type of {bits:#x}"), true)
++                    })?;
++                let mut flags = memory::payload_flags();
++                let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(OPAQUE);
++                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
++                let info = vk::MemoryAllocateInfo::default()
++                    .allocation_size(needs.size)
++                    .memory_type_index(index)
++                    .push_next(&mut flags)
++                    .push_next(&mut export)
++                    .push_next(&mut dedicated);
++                memory = (device.allocate_memory(&info, None)).map_err(on("vkAllocateMemory"))?;
++                (device.bind_buffer_memory(buffer, memory, 0)).map_err(on("vkBindBufferMemory"))?;
++                let of = vk::BufferDeviceAddressInfo::default().buffer(buffer);
++                let address = device.get_buffer_device_address(&of);
++                if !address.is_multiple_of(memory::BASE_ADDRESS) {
++                    return Err((format!("a buffer's address is {address:#x}"), true));
++                }
++                let drivers = device
++                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
++                    .map_err(on("vkMapMemory"))?;
++                let fd = (core.exports.handle(memory, crate::ExportHandle::OpaqueFd))
++                    .map_err(|e| (e.to_string(), true))?;
++                let drivers = NonNull::new(drivers.cast::<u8>())
++                    .ok_or_else(|| ("vkMapMemory: null".to_owned(), true))?;
++                let from = place(&fd, drivers, PROBE_LEN).map_err(|why| (why, true))?;
++                let at = map(&fd, from, PROBE_LEN as usize).ok_or_else(|| {
++                    let why = std::io::Error::last_os_error();
++                    (format!("its fd does not map: {why}"), true)
++                })?;
++                mapped = Some(at);
++                one(drivers.as_ptr().cast(), at.as_ptr().cast()).map_err(|why| (why, true))?;
++                agrees(core, buffer, at)
++                    .map_err(|(why, idle)| (format!("{why}, in memory type {index}"), idle))?;
++                Ok(index)
++            }
++        };
++        let judged = run();
++        // Where the GPU may still write it, it stays for the process's life.
++        if judged.as_ref().err().is_none_or(|&(_, idle)| idle) {
++            // SAFETY: the GPU is done with each, or never had it; a null one is let be, and the
++            // mapping is this function's own.
++            unsafe {
++                if let Some(at) = mapped {
++                    libc::munmap(at.as_ptr().cast(), PROBE_LEN as usize);
++                }
++                device.destroy_buffer(buffer, None);
++                device.free_memory(memory, None);
++            }
++        }
++        (judged.map_err(|(why, _)| why)).map(|memory_type| Exporting { memory_type })
++    }
++}
++
++/// Where in the file behind `fd`, an opaque fd of the driver's, the `len` bytes the driver maps at
++/// `drivers` lie: at its start, or after what the driver keeps there of its own, a whole number of
++/// pages (Mesa's software driver keeps one). Each allocation is asked, as nothing says that every one
++/// answers the same. Err: why they are nowhere in it, in words.
++///
++/// The bytes are left as they were.
++///
++/// # Safety
++///
++/// `drivers` maps `len` bytes, to read and write, which no one else has yet.
++pub(crate) unsafe fn place(fd: &OwnedFd, drivers: NonNull<u8>, len: u64) -> Result<u64, String> {
++    /// How many pages into the file they are looked for.
++    const PAGES: u64 = 64;
++    // SAFETY: a live descriptor, and a question of the host.
++    let (end, page) = unsafe {
++        let end = libc::lseek64(fd.as_raw_fd(), 0, libc::SEEK_END);
++        (end, libc::sysconf(libc::_SC_PAGESIZE))
++    };
++    let (Ok(end), Ok(page)) = (u64::try_from(end), u64::try_from(page)) else {
++        return Err(format!("its fd has no length: {end}"));
++    };
++    let Some(past) = end.checked_sub(len) else {
++        return Err(format!("its fd ends at {end}, before {len} bytes"));
++    };
++    let last = len as usize / size_of::<u64>() - 1;
++    let words = drivers.as_ptr().cast::<u64>();
++    // SAFETY: the caller's: the first word and the last lie in the mapping.
++    let was = unsafe { [words.read_volatile(), words.add(last).read_volatile()] };
++    // Two marks in turn at each end, so that no byte the file held before is taken for one.
++    let found = (0..=(past / page).min(PAGES))
++        .map(|at| at * page)
++        .find(|&from| {
++            let Some(files) = map(fd, from, len as usize) else {
++                return false;
++            };
++            let seen = files.as_ptr().cast::<u64>();
++            // SAFETY: both mappings are of `len` bytes, and the file's is this function's own.
++            unsafe {
++                let same = [7, 8].into_iter().all(|round| {
++                    words.write_volatile(mark(round, 0));
++                    words.add(last).write_volatile(mark(round, last));
++                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++                    seen.read_volatile() == mark(round, 0)
++                        && seen.add(last).read_volatile() == mark(round, last)
++                });
++                libc::munmap(files.as_ptr().cast(), len as usize);
++                same
++            }
++        });
++    // SAFETY: as above.
++    unsafe {
++        words.write_volatile(was[0]);
++        words.add(last).write_volatile(was[1]);
++    }
++    found.ok_or_else(|| format!("its fd, of {end} bytes, maps none of the driver's {len}"))
++}
++
++/// Whether two mappings of [`PROBE_LEN`] bytes are of the same ones: each shows what was written
++/// through the other. Err: which did not.
++///
++/// # Safety
++///
++/// Both map that many bytes, to read and write, which no one else has.
++unsafe fn one(drivers: *mut u64, files: *mut u64) -> Result<(), String> {
++    let words = PROBE_LEN as usize / size_of::<u64>();
++    let ways = [
++        (drivers, files, "the driver's mapping", 5),
++        (files, drivers, "the file's", 6),
++    ];
++    for (from, to, name, round) in ways {
++        // SAFETY: the caller's.
++        let missed = unsafe {
++            (0..words).for_each(|word| from.add(word).write_volatile(mark(round, word)));
++            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++            crate::readback::differing(to, words, |word| mark(round, word))
++        };
++        if missed != 0 {
++            return Err(format!(
++                "{missed} of {words} words written through {name} are not in the other"
++            ));
++        }
++    }
++    Ok(())
++}
++
++/// The probe's word `word` of round `round`: no other's of any round.
++fn mark(round: u64, word: usize) -> u64 {
++    (round << 56 | word as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
++}
++
+ /// Whether the GPU sees what the CPU writes through `map`, the mapping behind `buffer`, and the
+ /// CPU what the GPU writes, with the barriers of coherent memory alone: twice, as lines the CPU
+ /// holds from the first time are what would hide the GPU's second writes. Err: which side did not,
+@@ -500,9 +705,6 @@ fn agrees(
+             let words = PROBE_LEN as usize / size_of::<u64>();
+             let ours = map.as_ptr().cast::<u64>();
+             let theirs = shown.cast::<u64>();
+-            let mark = |round: u64, word: usize| {
+-                (round << 56 | word as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+-            };
+             let write = |at: *mut u64, round: u64| {
+                 (0..words).for_each(|word| at.add(word).write_volatile(mark(round, word)));
+             };
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f5c0335b8 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -717,7 +717,8 @@ impl Memory {
+         self.memory_type
+     }
+ 
+-    /// Whether this pooled block's allocation was exported as a `DMA_BUF` external memory object.
++    /// Whether this pooled block's allocation was exported as a `DMA_BUF` external memory object, or
++    /// has another such file ([`crate::export`]).
+     pub(crate) fn is_exported_dmabuf(&self) -> bool {
+         self.exported_dmabuf
+     }
+@@ -1088,6 +1089,9 @@ struct Allocation {
+     /// allocation and closed when the allocation is freed.
+     #[cfg(unix)]
+     dmabuf: Option<Arc<std::os::fd::OwnedFd>>,
++    /// The byte of `dmabuf` the allocation starts at ([`crate::hosted::place`]).
++    #[cfg(unix)]
++    dmabuf_from: u64,
+     /// The memory itself, where it was made outside Vulkan and imported ([`crate::hosted`]):
+     /// `mapping` is its own mapping, and it goes once the allocation is freed.
+     #[cfg(any(target_os = "android", target_os = "linux"))]
+@@ -2747,7 +2751,7 @@ impl Pool {
+             .iter()
+             .find(|a| a.id == memory.allocation)?;
+         let fd = alloc.dmabuf.as_ref().map(Arc::clone)?;
+-        Some((fd, memory.base))
++        Some((fd, alloc.dmabuf_from + memory.base))
+     }
+ 
+     /// For the instruction budget's tests: a take of `len` bytes of `class` that lands in the
+@@ -2785,6 +2789,8 @@ impl Pool {
+                 mapping: None,
+                 #[cfg(unix)]
+                 dmabuf: None,
++                #[cfg(unix)]
++                dmabuf_from: 0,
+                 #[cfg(any(target_os = "android", target_os = "linux"))]
+                 hosted: None,
+                 device_local: true,
+@@ -4811,15 +4817,18 @@ fn make_allocation(
+         _ => None,
+     };
+     #[cfg(any(target_os = "android", target_os = "linux"))]
+-    let handle = match hosted {
+-        Some(_) => crate::hosted::HANDLE,
+-        None => vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+-    };
++    let imported = hosted.as_ref().map(|_| crate::hosted::HANDLE);
+     #[cfg(not(any(target_os = "android", target_os = "linux")))]
+-    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
++    let imported = None;
++    // Where the driver exports it as an opaque fd, each allocation is its buffer's alone.
++    let opaque = imported.is_none() && core.exports.opaque_memory_type().is_some();
++    let exported = match opaque {
++        true => crate::ExportHandle::OpaqueFd,
++        false => crate::ExportHandle::DmaBuf,
++    };
++    let handle = imported.unwrap_or(exported.vk());
+     let mut external_buf = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+-    let mut export_mem = vk::ExportMemoryAllocateInfo::default()
+-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let mut export_mem = vk::ExportMemoryAllocateInfo::default().handle_types(exported.vk());
+     let mut info = vk::BufferCreateInfo::default()
+         .flags(create)
+         .size(len)
+@@ -4840,6 +4849,7 @@ fn make_allocation(
+     let mut flags = vk::MemoryAllocateFlagsInfo::default()
+         .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | allocate);
+     let mut export_flags = payload_flags();
++    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+     let memory_type_index = export_dmabuf_mt.unwrap_or_else(|| core.memory_type(class));
+     let bits = requirements.memory_type_bits;
+     #[cfg(any(target_os = "android", target_os = "linux"))]
+@@ -4863,6 +4873,10 @@ fn make_allocation(
+             .allocation_size(requirements.size.max(len))
+             .memory_type_index(memory_type_index)
+             .push_next(&mut export_flags);
++        let allocate_info = match opaque {
++            true => allocate_info.push_next(&mut dedicated),
++            false => allocate_info,
++        };
+         #[cfg(any(target_os = "android", target_os = "linux"))]
+         let mut import = hosted.as_ref().map(crate::hosted::Hosted::import);
+         #[cfg(any(target_os = "android", target_os = "linux"))]
+@@ -4904,6 +4918,8 @@ fn make_allocation(
+         mapping: None,
+         #[cfg(unix)]
+         dmabuf: None,
++        #[cfg(unix)]
++        dmabuf_from: 0,
+         #[cfg(any(target_os = "android", target_os = "linux"))]
+         hosted,
+         device_local: !spilled && core.device_local & (1 << memory_type_index) != 0,
+@@ -5004,11 +5020,25 @@ fn make_allocation(
+         }
+         #[cfg(unix)]
+         if export_dmabuf {
+-            match core
+-                .exports
+-                .handle(allocation.memory, crate::ExportHandle::DmaBuf)
+-            {
+-                Ok(fd) => allocation.dmabuf = Some(Arc::new(fd)),
++            match core.exports.handle(allocation.memory, exported) {
++                Ok(fd) => {
++                    #[cfg(any(target_os = "android", target_os = "linux"))]
++                    if let (true, Some(Mapping(at))) = (opaque, &allocation.mapping) {
++                        // SAFETY: the driver's mapping of the whole allocation, which no block has
++                        // yet.
++                        match unsafe { crate::hosted::place(&fd, *at, len) } {
++                            Ok(from) => allocation.dmabuf_from = from,
++                            Err(_) => {
++                                free_allocation(core, allocation);
++                                return Err(Error::Vulkan {
++                                    call: "vkGetMemoryFdKHR",
++                                    result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
++                                });
++                            }
++                        }
++                    }
++                    allocation.dmabuf = Some(Arc::new(fd));
++                }
+                 Err(error) => {
+                     free_allocation(core, allocation);
+                     return Err(error);
+@@ -6026,6 +6056,7 @@ mod dmabuf_fit_tests {
+             len: ALLOCATION_LEN,
+             mapping: None,
+             dmabuf,
++            dmabuf_from: 0,
+             #[cfg(any(target_os = "android", target_os = "linux"))]
+             hosted: None,
+             device_local: true,
+@@ -6098,6 +6129,7 @@ mod dmabuf_fit_tests {
+                 len: PRIVATE_ALLOCATION_LEN,
+                 mapping: None,
+                 dmabuf: None,
++                dmabuf_from: 0,
+                 #[cfg(any(target_os = "android", target_os = "linux"))]
+                 hosted: None,
+                 device_local: true,
+diff --git a/crates/metal2vulkan-runtime/src/tests/hosted.rs b/crates/metal2vulkan-runtime/src/tests/hosted.rs
+index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..aa8037796dd2bd7410bd2fc72883fd50554e45d4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/hosted.rs
++++ b/crates/metal2vulkan-runtime/src/tests/hosted.rs
+@@ -3,6 +3,7 @@
+ //! carries its file; what another mapping of the file holds is what the block's own mapping and
+ //! the GPU read, and what the GPU writes is what that mapping shows; two blocks of one allocation
+ //! share its file at their own offsets; and a consumer that does not opt in keeps blocks with none.
++//! And the same of the driver's own memory, exported as opaque fds that map.
+ 
+ #[cfg(all(target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
+ mod on_device {
+@@ -59,44 +60,56 @@ mod on_device {
+     #[test]
+     fn shared_blocks_of_hosted_memory_are_one_with_their_files() {
+         each_device(Label::HostedBlocks, |name, _, device| {
+-            let report = device.shared_dmabuf_report();
+-            assert!(report.contains("no dma-buf export"), "{report}");
+-            assert_eq!(report, device.shared_dmabuf_report());
+-            if !device.exports_shared_dmabuf() {
+-                eprintln!("{report}");
+-                return;
+-            }
+-            assert!(
+-                report.contains("imported from the host's own memory"),
+-                "{report}"
+-            );
+-            // Not opted in: the driver's own memory, with no file.
+-            let (plain, _) = buffer(&device, MemoryClass::Shared);
+-            assert!(plain.dmabuf().is_none());
+-            assert!(device.enable_shared_dmabuf());
++            are_one_with_their_files(name, &device, "imported from the host's own memory");
++        });
++    }
+ 
+-            let (from, from_buffer) = buffer(&device, MemoryClass::Shared);
+-            let (to, to_buffer) = buffer(&device, MemoryClass::Shared);
+-            let (_far, far_buffer) = buffer(&device, MemoryClass::Private);
+-            let ((a, at), (b, bt)) = (from.dmabuf().unwrap(), to.dmabuf().unwrap());
+-            assert!(a.as_raw_fd() != b.as_raw_fd() || at.abs_diff(bt) >= LEN);
+-            let (theirs, shown) = (Other::of(&from, LEN as usize), Other::of(&to, LEN as usize));
+-            for round in 0..3u8 {
+-                for (i, byte) in theirs.bytes().iter_mut().enumerate() {
+-                    *byte = (i as u8).wrapping_mul(31).wrapping_add(round);
+-                }
+-                let queue = device.new_command_queue(4).unwrap();
+-                let commands = queue.command_buffer().unwrap();
+-                let mut blit = commands.blit_command_encoder().unwrap();
+-                blit.copy_from_buffer_to_buffer(&from_buffer, 0, &far_buffer, 0, LEN)
+-                    .unwrap();
+-                blit.copy_from_buffer_to_buffer(&far_buffer, 0, &to_buffer, 0, LEN)
+-                    .unwrap();
+-                blit.end_encoding();
+-                commands.commit().unwrap();
+-                finished(name, &commands);
+-                assert!(shown.bytes() == theirs.bytes(), "round {round}");
+-            }
++    /// The same where the driver takes no memory made outside Vulkan and exports its own.
++    #[test]
++    fn shared_blocks_of_opaque_fds_are_one_with_their_files() {
++        each_device(Label::OpaqueBlocks, |name, _, device| {
++            (device.core().exports.hosts_none).store(true, std::sync::atomic::Ordering::Release);
++            are_one_with_their_files(name, &device, "exported as opaque fds that map");
+         });
+     }
++
++    fn are_one_with_their_files(name: &str, device: &Device, way: &str) {
++        let report = device.shared_dmabuf_report();
++        assert!(report.contains("no dma-buf export"), "{report}");
++        assert_eq!(report, device.shared_dmabuf_report());
++        if !device.exports_shared_dmabuf() {
++            // Mesa's software driver has both ways: a test that ends here has shown nothing.
++            assert!(!cfg!(m2v_cpu_icd), "{name}: {report}");
++            eprintln!("{report}");
++            return;
++        }
++        assert!(report.contains(way), "{report}");
++        // Not opted in: the driver's own memory, with no file.
++        let (plain, _) = buffer(device, MemoryClass::Shared);
++        assert!(plain.dmabuf().is_none());
++        assert!(device.enable_shared_dmabuf());
++
++        let (from, from_buffer) = buffer(device, MemoryClass::Shared);
++        let (to, to_buffer) = buffer(device, MemoryClass::Shared);
++        let (_far, far_buffer) = buffer(device, MemoryClass::Private);
++        let ((a, at), (b, bt)) = (from.dmabuf().unwrap(), to.dmabuf().unwrap());
++        assert!(a.as_raw_fd() != b.as_raw_fd() || at.abs_diff(bt) >= LEN);
++        let (theirs, shown) = (Other::of(&from, LEN as usize), Other::of(&to, LEN as usize));
++        for round in 0..3u8 {
++            for (i, byte) in theirs.bytes().iter_mut().enumerate() {
++                *byte = (i as u8).wrapping_mul(31).wrapping_add(round);
++            }
++            let queue = device.new_command_queue(4).unwrap();
++            let commands = queue.command_buffer().unwrap();
++            let mut blit = commands.blit_command_encoder().unwrap();
++            blit.copy_from_buffer_to_buffer(&from_buffer, 0, &far_buffer, 0, LEN)
++                .unwrap();
++            blit.copy_from_buffer_to_buffer(&far_buffer, 0, &to_buffer, 0, LEN)
++                .unwrap();
++            blit.end_encoding();
++            commands.commit().unwrap();
++            finished(name, &commands);
++            assert!(shown.bytes() == theirs.bytes(), "round {round}");
++        }
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index f9cf79042bcba6603ad3ff35f07aafd4b431e1e9..8776ee0397ab1e6cc0d2cae185a939f4c452423d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -696,6 +696,7 @@ labels! {
+     HostLimitShared = "host_limit_shared",
+     HostLimitSpill = "host_limit_spill",
+     HostedBlocks = "hosted_blocks",
++    OpaqueBlocks = "opaque_blocks",
+     HostMake = "host_make",
+     HostShortBuffer = "host_short_buffer",
+     IcbCaches = "icb_caches",

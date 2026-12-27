@@ -11,23 +11,28 @@ own export or imported memory of the host's, or why there is none.
 Upstream-Status: Pending
 Signed-off-by: Claude <noreply@anthropic.com>
 ---
- crates/reims-vgpu/src/graphics.rs       | 5 +++++
- crates/reims-vgpu/src/pool.rs           | 6 ++++++
- crates/reims-vgpu/src/pool/rt_blocks.rs | 4 ++++
- 3 files changed, 15 insertions(+)
+ crates/reims-vgpu/src/graphics.rs       | 10 ++++++++++
+ crates/reims-vgpu/src/pool.rs           |  6 ++++++
+ crates/reims-vgpu/src/pool/rt_blocks.rs |  4 ++++
+ 3 files changed, 20 insertions(+)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index db1bfb2a02cc84853856372f8842330bf6e33144..340e86296879a3eaceadd3c65a851f43309f1227 100644
+index db1bfb2a02cc84853856372f8842330bf6e33144..3e93b3e8255eaec35882e2f8da68ad6fc1a7488a 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -1083,6 +1083,11 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+@@ -1083,6 +1083,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
              let block_source = platform.block_source(&gpu_device);
              // The guest's Shared pool, its blocks the source's. Its range is what the GPU's
              // memory heaps hold, at most the guest's RAM, of the addresses the host can give.
 +            if let (Some((_, host)), Some(source)) = (&pool_host, &block_source)
 +                && host.add_fd.is_some()
 +            {
-+                log::info!("pool: files of Shared blocks: {}", source.shared_dmabuf_report());
++                // On stderr, whatever the host does with the log: a device whose blocks have no such
++                // files keeps a copy of every buffer the guest writes.
++                reims_vgpu_vulkan::core::logging::write_stderr(&format!(
++                    "reims-vgpu: pool: files of Shared blocks: {}\n",
++                    source.shared_dmabuf_report()
++                ));
 +            }
              let shared_pool = match pool_host {
                  Some((_, host))
