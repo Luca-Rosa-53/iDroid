@@ -1949,6 +1949,7 @@ struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
   int dir = -1;  // a local address's directory, where its host path is too long (read_local)
+  std::string daemon_host_path;  // host-side socket path outside guest root for idroid-daemon
 
   LoDir lo_dir;
   Address() = default;
@@ -2013,8 +2014,26 @@ struct Address {
     name[n] = 0;
     char ignored[path::kMax], resolved[path::kMax];
     if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
-    std::string host(path::root(), path::root_len());
-    host += resolved;
+    std::string host;
+    if (strcmp(resolved, "/private/var/idroid/daemon.sock") == 0) {
+      // Keep the privileged idroid-daemon control socket outside the mounted guest root
+      // so sandboxed guest apps sharing the host Linux UID cannot connect to it directly.
+      if (!for_bind || strcmp(g_exe_path, "/usr/libexec/idroid-daemon") != 0) return d::EACCES_;
+      std::string_view root(path::root(), path::root_len());
+      size_t rslash = root.rfind('/');
+      if (rslash != std::string_view::npos && rslash > 0) {
+        host.assign(root.data(), rslash);
+        host += "/idroid-daemon.sock";
+      } else {
+        host.assign(root.data(), root.size());
+        host += "/../idroid-daemon.sock";
+      }
+      daemon_host_path = host;
+      unlink(host.c_str());
+    } else {
+      host.assign(path::root(), path::root_len());
+      host += resolved;
+    }
     if (host.size() < sizeof un.sun_path) {
       memcpy(un.sun_path, host.c_str(), host.size() + 1);
       len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + host.size() + 1);
@@ -2080,7 +2099,19 @@ struct Address {
     size_t have = len > offsetof(sockaddr_un, sun_path) ? len - offsetof(sockaddr_un, sun_path) : 0;
     std::string_view host(un.sun_path, strnlen(un.sun_path, have));
     std::string_view root(path::root(), path::root_len());
-    if (!host.empty() && host.starts_with(root) &&
+    std::string daemon_host;
+    if (size_t rslash = root.rfind('/'); rslash != std::string_view::npos && rslash > 0) {
+      daemon_host.assign(root.data(), rslash);
+      daemon_host += "/idroid-daemon.sock";
+    } else {
+      daemon_host.assign(root.data(), root.size());
+      daemon_host += "/../idroid-daemon.sock";
+    }
+    if (!host.empty() && host == daemon_host) {
+      static constexpr std::string_view kDaemonGuest = "/private/var/idroid/daemon.sock";
+      memcpy(out + 2, kDaemonGuest.data(), kDaemonGuest.size());
+      n = static_cast<uint32_t>(2 + kDaemonGuest.size() + 1);
+    } else if (!host.empty() && host.starts_with(root) &&
         (host.size() == root.size() || host[root.size()] == '/')) {
       std::string_view guest = host.substr(root.size());
       if (guest.empty()) guest = "/";
@@ -3063,7 +3094,11 @@ bool filter_carplay_peer(int fd, uint32_t peer) {
 
 Sys bind_guest(int fd, Address& addr) {
   const auto link = wifi::carplay_link();
-  auto ordinary = [&] { return host(bind(fd, addr.ptr(), addr.len)); };
+  auto ordinary = [&] {
+    Sys res = host(bind(fd, addr.ptr(), addr.len));
+    if (!res.err && !addr.daemon_host_path.empty()) chmod(addr.daemon_host_path.c_str(), 0600);
+    return res;
+  };
   const bool is_airplay = !strcmp(g_exe_path, "/usr/libexec/airplayd");
   if (!link || (!is_airplay && !is_carplay_media_daemon(g_exe_path))) return ordinary();
   uint16_t req_port_be = 0;
@@ -3647,15 +3682,6 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
-// The log's word on connections to the network that failed, a few a process: who and why, not
-// where to. error is Linux's.
-void note_connect_failure(int error) {
-  static std::atomic<uint32_t> failures{0};
-  if (failures.fetch_add(1, std::memory_order_relaxed) >= 8) return;
-  const char* base = strrchr(g_exe_path, '/');
-  logf("ikernel: %s: a connection failed: %s", base ? base + 1 : g_exe_path, strerror(error));
-}
-
 Sys connect_socket(int fd, Address& dst) {
   if (int e = route_carplay(fd, dst)) {
     kevent::socket_ready(fd);
@@ -3694,7 +3720,6 @@ Sys connect_socket(int fd, Address& dst) {
       if (auto meta = socket_meta(fd, inet))
         meta->connect_attempted.store(true, std::memory_order_release);
     }
-    if (inet && !lo_routed(dst)) note_connect_failure(connect_err);
     kevent::socket_ready(fd);
   }
   return result;
@@ -3725,7 +3750,6 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-  if (value) note_connect_failure(value);
   if (!value) tcp_endpoints::connected(fd);
   return option_result(a, value ? d::err(value) : 0, n);
 }
@@ -4180,18 +4204,29 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
   const bool route_type = type_query && net_route_fd(fd);
   // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
-  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0.
-  if (get && domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0; SwiftNIO
+  // also configures SO_SNDBUF/SO_RCVBUF and queries SO_ERROR on AF_UNIX channels.
+  if (domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+    const int lopt = opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF;
+    if (get) {
+      int value = 0;
+      socklen_t size = sizeof value;
+      if (getsockopt(fd, SOL_SOCKET, lopt, &value, &size) < 0)
+        return Sys::fail(d::err(errno));
+      return option_result(a, value);
+    }
     int value = 0;
-    socklen_t size = sizeof value;
-    if (getsockopt(fd, SOL_SOCKET, opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF, &value, &size) < 0)
+    if (!a[3] || a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+    if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+    if (setsockopt(fd, SOL_SOCKET, lopt, &value, sizeof value) < 0)
       return Sys::fail(d::err(errno));
-    return option_result(a, value);
+    return Sys::ok();
   }
-  // Local sockets also have real send/receive deadlines, readable data, and SO_NOSIGPIPE.
+  // Local sockets also have real send/receive deadlines, SO_ERROR, readable data, and SO_NOSIGPIPE.
   // Use the same Darwin conversions as Internet sockets.
   const bool local_io = domain == AF_UNIX && level == 0xffff &&
-                        (opt == 0x1005 || opt == 0x1006 || opt == 0x1022 || (get && opt == 0x1020));
+                        (opt == 0x1005 || opt == 0x1006 || opt == 0x1022 ||
+                         (get && (opt == 0x1007 || opt == 0x1020)));
   if (domain != AF_INET && domain != AF_INET6 && !local_io &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -5945,18 +5980,6 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
   return true;
 }
 
-// The log's word on whether names are found: the first one that is, and the first that are not.
-// Not which names, which are the user's.
-void note_lookup(bool found, bool android, std::chrono::steady_clock::time_point asked) {
-  static std::atomic<uint32_t> founds{0}, misses{0};
-  const uint32_t n = (found ? founds : misses).fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n > (found ? 1u : 16u)) return;
-  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - asked).count();
-  logf("ikernel: name lookups: %s through %s in %lld ms", found ? "the first found" : "one not found",
-       android ? "Android's resolver" : "the network's servers", static_cast<long long>(ms));
-}
-
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
@@ -5993,7 +6016,6 @@ Sys resolve4(const uint64_t* a) {
 
   uint8_t stage[256] = {};
   const size_t stage_cap = std::min<size_t>(cap, sizeof stage);
-  const auto asked = std::chrono::steady_clock::now();
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::err(errno));
   timeval tv{5, 0};
@@ -6017,7 +6039,6 @@ Sys resolve4(const uint64_t* a) {
       resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
     }
   }
-  note_lookup(out_len != 0, used_android_dns, asked);
   if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
   if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
   return Sys::ok();

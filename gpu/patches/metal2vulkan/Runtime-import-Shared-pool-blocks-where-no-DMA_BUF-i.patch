@@ -18,8 +18,7 @@ that file is coherent with the GPU, so the device is asked as the
 consumer first wants such blocks: the GPU copies 1 MiB the CPU has just
 written, and writes 1 MiB the CPU holds in its caches, twice. A device
 that fails keeps its copies. Device::shared_dmabuf_report says which way
-was taken, or why none was, and how hardware buffers of two other usages
-fared, which the device then does not use.
+was taken, or why none was.
 
 Upstream-Status: Pending
 Signed-off-by: Claude <noreply@anthropic.com>
@@ -27,7 +26,7 @@ Signed-off-by: Claude <noreply@anthropic.com>
  crates/metal2vulkan-runtime/README.md         |   6 +-
  crates/metal2vulkan-runtime/src/device.rs     |  35 +-
  crates/metal2vulkan-runtime/src/export.rs     |  64 +-
- crates/metal2vulkan-runtime/src/hosted.rs     | 671 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/hosted.rs     | 633 ++++++++++++++++++
  crates/metal2vulkan-runtime/src/lib.rs        |   2 +
  crates/metal2vulkan-runtime/src/memory.rs     |  71 +-
  crates/metal2vulkan-runtime/src/readback.rs   |  23 +
@@ -35,7 +34,7 @@ Signed-off-by: Claude <noreply@anthropic.com>
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
  crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
  .../src/tests/pass_barriers.rs                |   2 +
- 11 files changed, 963 insertions(+), 15 deletions(-)
+ 11 files changed, 925 insertions(+), 15 deletions(-)
  create mode 100644 crates/metal2vulkan-runtime/src/hosted.rs
  create mode 100644 crates/metal2vulkan-runtime/src/tests/hosted.rs
 
@@ -214,10 +213,10 @@ index ef0005978c01920b30f5d1ef26d8659690def889..bfc8632c1b87765808c4214a02cb9da7
  
 diff --git a/crates/metal2vulkan-runtime/src/hosted.rs b/crates/metal2vulkan-runtime/src/hosted.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb0aabc017
+index 0000000000000000000000000000000000000000..dd0e075bf5459dba409317c8cd153a605d5354d0
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/hosted.rs
-@@ -0,0 +1,671 @@
+@@ -0,0 +1,633 @@
 +//! Shared pool allocations in memory another process can map, on a driver that exports no dma-buf:
 +//! the memory is made first, outside Vulkan, and imported.
 +//!
@@ -260,9 +259,6 @@ index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb
 +    loader: ash::ext::external_memory_host::Device,
 +    /// The memory type every allocation is imported in.
 +    memory_type: u32,
-+    /// The usage every hardware buffer is allocated with.
-+    #[cfg(target_os = "android")]
-+    usage: u64,
 +}
 +
 +/// One allocation's memory, mapped. Its pages go when it is dropped and the driver's import of
@@ -442,39 +438,9 @@ index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb
 +}
 +
 +impl Hosting {
-+    /// How `core`'s device imports such memory, tried ([`Hosting::tried`]). Err: what kept it from
-+    /// one, in words.
-+    #[cfg(not(target_os = "android"))]
++    /// How `core`'s device imports such memory, tried: a buffer made, imported, bound and shown to
++    /// the CPU and the GPU in turn. Err: what kept it from one, in words.
 +    pub(crate) fn of(core: &crate::device::Core) -> Result<Hosting, String> {
-+        Hosting::tried(core)
-+    }
-+
-+    /// How `core`'s device imports such memory, tried ([`Hosting::tried`]). Err: what kept it from
-+    /// one, in words, and how the same went with hardware buffers of the other usages, which the
-+    /// phone's allocator may give memory of another kind: those only for whoever reads the words, as
-+    /// a CPU may read such memory slowly.
-+    #[cfg(target_os = "android")]
-+    pub(crate) fn of(core: &crate::device::Core) -> Result<Hosting, String> {
-+        Hosting::tried(core, android::USAGE).map_err(|mut why| {
-+            for usage in android::OTHER_USAGES {
-+                why.push_str(&match Hosting::tried(core, usage) {
-+                    Ok(way) => format!(
-+                        "; with usage {usage:#x} it is, in memory type {}",
-+                        way.memory_type
-+                    ),
-+                    Err(other) => format!("; with usage {usage:#x}: {other}"),
-+                });
-+            }
-+            why
-+        })
-+    }
-+
-+    /// One way, tried: a buffer made, imported, bound and shown to the CPU and the GPU in turn. Err:
-+    /// what kept the device from it, in words.
-+    fn tried(
-+        core: &crate::device::Core,
-+        #[cfg(target_os = "android")] usage: u64,
-+    ) -> Result<Hosting, String> {
 +        let (instance, device) = (core.instance.vk(), &core.device);
 +        #[cfg(target_os = "android")]
 +        let (name, loader) = (
@@ -512,8 +478,6 @@ index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb
 +        let mut hosting = Hosting {
 +            loader,
 +            memory_type: 0,
-+            #[cfg(target_os = "android")]
-+            usage,
 +        };
 +        let hosted = (hosting.make(PROBE_LEN)).map_err(|e| format!("making one: {e}"))?;
 +        let listed = memory::import_requirements(core, PROBE_LEN, HANDLE);
@@ -550,7 +514,7 @@ index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb
 +            // The GPU may still write it: it stays for the process's life.
 +            std::mem::forget(hosted);
 +        }
-+        judged.map_err(|(why, _)| format!("{why}, in memory type {}", hosting.memory_type))?;
++        judged.map_err(|(why, _)| why)?;
 +        Ok(hosting)
 +    }
 +
@@ -603,8 +567,8 @@ index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb
 +    #[cfg(target_os = "android")]
 +    pub(crate) fn make(&self, len: u64) -> Result<Hosted, Error> {
 +        let bytes = usize::try_from(len).map_err(|_| out_of_memory("AHardwareBuffer_allocate"))?;
-+        let buffer = android::Buffer::new(len, self.usage)
-+            .ok_or_else(|| out_of_memory("AHardwareBuffer_allocate"))?;
++        let buffer =
++            android::Buffer::new(len).ok_or_else(|| out_of_memory("AHardwareBuffer_allocate"))?;
 +        let mut offered = vk::AndroidHardwareBufferPropertiesANDROID::default();
 +        // SAFETY: the extension is enabled, and the buffer is live.
 +        unsafe { (self.loader).get_android_hardware_buffer_properties(buffer.raw(), &mut offered) }
@@ -783,10 +747,7 @@ index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb
 +    /// `AHARDWAREBUFFER_FORMAT_BLOB`: `width` bytes.
 +    const BLOB: u32 = 0x21;
 +    /// `AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN`, `_CPU_WRITE_OFTEN` and `_GPU_DATA_BUFFER`.
-+    pub(super) const USAGE: u64 = 3 | 3 << 4 | 1 << 24;
-+
-+    /// The same with a CPU that reads rarely, and with one that never reads.
-+    pub(super) const OTHER_USAGES: [u64; 2] = [2 | 3 << 4 | 1 << 24, 3 << 4 | 1 << 24];
++    const USAGE: u64 = 3 | 3 << 4 | 1 << 24;
 +
 +    #[link(name = "android")]
 +    unsafe extern "C" {
@@ -809,13 +770,13 @@ index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb
 +    }
 +
 +    impl Buffer {
-+        pub(super) fn new(len: u64, usage: u64) -> Option<Buffer> {
++        pub(super) fn new(len: u64) -> Option<Buffer> {
 +            let desc = Desc {
 +                width: u32::try_from(len).ok()?,
 +                height: 1,
 +                layers: 1,
 +                format: BLOB,
-+                usage,
++                usage: USAGE,
 +                stride: 0,
 +                rfu0: 0,
 +                rfu1: 0,
