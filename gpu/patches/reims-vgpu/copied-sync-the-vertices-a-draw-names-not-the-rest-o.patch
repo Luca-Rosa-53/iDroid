@@ -60,10 +60,10 @@ index ba8e3a7770a6d83eb1718fbf5fa41f711931e2c8..130e96790d432c07fedf5ff0c87ce0a5
  /// since it was last written, and nothing else: the repeats' line and rt's diagnostic lines,
  /// which a reset, the exit and an ask write with it ([`write_counts`]), each say what came since
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index cd03f0bd9a8a1bcb7c24c4b4389583c7ca7a8dc7..6f63f0cd09dd7292964c83c3a776a3e4f68fcc79 100644
+index f387a18cb564b73a6ad5e165e024d09a95f0433f..28e7db615c11ada2c1119f1eeaedb617ef4f9904 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -2846,15 +2846,16 @@ fn copied(
+@@ -3033,15 +3033,16 @@ fn copied(
              (homes.0.lock()).insert(block.id, Mapped { first, again: None });
              super::diag::copy_made(block.id);
              crate::answer::count_kind(IMPORTS_COPIED);
@@ -1392,10 +1392,10 @@ index 208bf1dd79ad0d510c4d8fb04a4958f09c4f845e..4e13d185779ab9af8562f68f74835c81
  }
  
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index eca426f61d6d63918e0b0c186075dd43b389d4cd..db1bfb2a02cc84853856372f8842330bf6e33144 100644
+index f18c1325082c8831bcd195b9f1ece06eeb6606c4..214ba7b182cf14173527d0df50ce05094ec988af 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -1010,16 +1010,25 @@ impl Drop for CountsRewrite {
+@@ -1015,16 +1015,25 @@ impl Drop for CountsRewrite {
  }
  
  /// The counts' rewrite thread ([`CountsRewrite`]): a write of the counts that changed every

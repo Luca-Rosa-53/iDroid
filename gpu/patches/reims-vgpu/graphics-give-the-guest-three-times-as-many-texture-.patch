@@ -141,10 +141,10 @@ index 00c8729c40501f438df6e369a26fa0a7044caf77..208ac8d29491b77ef122e5e5be27f9ba
          // thread counts its own meanwhile (the gauges' look, `rt_platform::gauge_log`), as here.
          let reservable: Vec<&str> = (RtRefusal::ALL.iter().map(|kind| kind.code()))
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-index d1a4bc7a980f074f1451d762fb02e2baa52e66e9..9823267310fb6ed4c0c494ba39f95a3ca54e061e 100644
+index a43f98f959d7b32577367485905732347034f5e7..25b45ec7873338c23e56475b129bd3881c6d4182 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-@@ -2617,7 +2617,7 @@ mod tests {
+@@ -2682,7 +2682,7 @@ mod tests {
              height: 4,
              ..TextureDesc::default()
          };
@@ -153,7 +153,7 @@ index d1a4bc7a980f074f1451d762fb02e2baa52e66e9..9823267310fb6ed4c0c494ba39f95a3c
          assert_eq!(device.reserve_resource_indices(0, &guests), Ok(()));
  
          let own: Vec<_> = (0..16).map(|_| make(&small).expect("a texture")).collect();
-@@ -2637,6 +2637,14 @@ mod tests {
+@@ -2702,6 +2702,14 @@ mod tests {
              ..small
          };
          assert_eq!(make(&placed).as_ref().map(index), Some(7));

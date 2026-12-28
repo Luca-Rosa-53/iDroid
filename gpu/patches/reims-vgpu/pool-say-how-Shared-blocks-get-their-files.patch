@@ -17,10 +17,10 @@ Signed-off-by: Claude <noreply@anthropic.com>
  3 files changed, 20 insertions(+)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index db1bfb2a02cc84853856372f8842330bf6e33144..3e93b3e8255eaec35882e2f8da68ad6fc1a7488a 100644
+index 214ba7b182cf14173527d0df50ce05094ec988af..dcb276d74a2fac1b693399425e5960ae8477160f 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -1083,6 +1083,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+@@ -1088,6 +1088,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
              let block_source = platform.block_source(&gpu_device);
              // The guest's Shared pool, its blocks the source's. Its range is what the GPU's
              // memory heaps hold, at most the guest's RAM, of the addresses the host can give.
@@ -38,7 +38,7 @@ index db1bfb2a02cc84853856372f8842330bf6e33144..3e93b3e8255eaec35882e2f8da68ad6f
                  Some((_, host))
                      if host.add_fd.is_some()
 diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
-index 5a3de13e14a66bfe7412454231bb31093ae0465f..bb7b7eb974b7db7486bcaa184da58a7275ee4c76 100644
+index 5ba166905b809e7c273a2459e001bebed43143eb..876fff3140256e8559c0b35a876c67b009e726a0 100644
 --- a/crates/reims-vgpu/src/pool.rs
 +++ b/crates/reims-vgpu/src/pool.rs
 @@ -484,6 +484,12 @@ pub trait BlockSource: Send + Sync {
@@ -55,10 +55,10 @@ index 5a3de13e14a66bfe7412454231bb31093ae0465f..bb7b7eb974b7db7486bcaa184da58a72
      /// returning whether export is enabled.
      fn enable_shared_dmabuf(&self) -> bool {
 diff --git a/crates/reims-vgpu/src/pool/rt_blocks.rs b/crates/reims-vgpu/src/pool/rt_blocks.rs
-index 24a4fa0270bc76db6b9b2b4140ccfa70db736dc0..39132c1b25c1c92ba1112598acd07817b5c15ed8 100644
+index d5e9bdcaa853e34f2596d68af182f4718fe11a2f..0f78c367c52a71d3dce19c319674df95da65a76f 100644
 --- a/crates/reims-vgpu/src/pool/rt_blocks.rs
 +++ b/crates/reims-vgpu/src/pool/rt_blocks.rs
-@@ -231,6 +231,10 @@ impl BlockSource for RtBlocks {
+@@ -244,6 +244,10 @@ impl BlockSource for RtBlocks {
          self.device.rt().exports_shared_dmabuf()
      }
  

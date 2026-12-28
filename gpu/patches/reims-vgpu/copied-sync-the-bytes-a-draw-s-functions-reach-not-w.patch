@@ -45,10 +45,10 @@ Signed-off-by: Claude <noreply@anthropic.com>
  create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/copied/slots.rs
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index ce6efdb82bda03e10128da18fc9e7184b0738a86..cd03f0bd9a8a1bcb7c24c4b4389583c7ca7a8dc7 100644
+index 5ff96dfd3734622d91208e1154cf782847586814..f387a18cb564b73a6ad5e165e024d09a95f0433f 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -2788,13 +2788,17 @@ fn refused(
+@@ -2975,13 +2975,17 @@ fn refused(
          refuse();
          return None;
      }
@@ -67,7 +67,7 @@ index ce6efdb82bda03e10128da18fc9e7184b0738a86..cd03f0bd9a8a1bcb7c24c4b4389583c7
          (Kind::Merges, None),
          |_| refuse(),
      )
-@@ -2842,8 +2846,10 @@ fn copied(
+@@ -3029,8 +3033,10 @@ fn copied(
              (homes.0.lock()).insert(block.id, Mapped { first, again: None });
              super::diag::copy_made(block.id);
              crate::answer::count_kind(IMPORTS_COPIED);
