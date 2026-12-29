@@ -16,24 +16,21 @@ file's and the GPU theirs, as the import's probe asks. Where in the file
 the memory starts is the driver's too (Mesa's software driver keeps a page
 of its own before it), so look for it, in each allocation as it is made.
 
-That driver lists only uncached memory for a buffer made as an exported
-one, and a guest reads its Shared buffers as if they were cached. So where
-the device's own Shared type is not listed, try it first with a buffer not
-made so. Vulkan asks for the listed one (VUID-VkBindBufferMemoryInfo-
-memory-02726), so this too is only as the probe finds it, and a device
-that fails it takes the listed type. The report says how fast the CPU
-reads what was taken.
+Take the memory types from the buffer itself: Qualcomm's answers
+vkGetDeviceBufferMemoryRequirements for one made as an exported buffer as
+if it were a plain one. The report says which they are, and how fast the
+CPU reads the type taken.
 
 Upstream-Status: Pending
 Signed-off-by: Claude <noreply@anthropic.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs     |   5 +-
- crates/metal2vulkan-runtime/src/export.rs     |  66 +++-
- crates/metal2vulkan-runtime/src/hosted.rs     | 304 +++++++++++++++++-
- crates/metal2vulkan-runtime/src/memory.rs     |  62 +++-
- .../metal2vulkan-runtime/src/tests/hosted.rs  | 103 +++---
- .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
- 6 files changed, 475 insertions(+), 67 deletions(-)
+ crates/metal2vulkan-runtime/src/export.rs     |  50 +++-
+ crates/metal2vulkan-runtime/src/hosted.rs     | 250 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/memory.rs     |  60 ++++-
+ .../metal2vulkan-runtime/src/tests/hosted.rs  |  87 +++---
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ 6 files changed, 387 insertions(+), 66 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 index 6188df1bb80f7126b22b5329ab09f0e3facbbe01..1e63f83ec4c34af2cf3f39b06a4ef9216b0deb6b 100644
@@ -52,10 +49,10 @@ index 6188df1bb80f7126b22b5329ab09f0e3facbbe01..1e63f83ec4c34af2cf3f39b06a4ef921
          let core = &self.shared.core;
          core.exports.find_shared(core)
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
-index bfc8632c1b87765808c4214a02cb9da7d0c64042..93377b35c5a50c2de5dc1f7493a7cc865142427d 100644
+index bfc8632c1b87765808c4214a02cb9da7d0c64042..3cd4bb1a8b8f7f34d7f6993e2e6edfd95bdaa0bd 100644
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
-@@ -115,6 +115,17 @@ pub(crate) struct Exports {
+@@ -115,6 +115,13 @@ pub(crate) struct Exports {
      /// ([`Exports::find_shared`]), as it takes the GPU's own answer.
      #[cfg(any(target_os = "android", target_os = "linux"))]
      hosting: std::sync::OnceLock<Result<crate::hosted::Hosting, String>>,
@@ -66,14 +63,10 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..93377b35c5a50c2de5dc1f7493a7cc86
 +    /// For the device tests: no memory made outside Vulkan, as on a driver that refuses it.
 +    #[cfg(all(test, target_os = "linux"))]
 +    pub(crate) hosts_none: AtomicBool,
-+    /// For the device tests: the driver lists the device's Shared memory type for no exported
-+    /// buffer, as Qualcomm's does.
-+    #[cfg(all(test, target_os = "linux"))]
-+    pub(crate) lists_none_cached: AtomicBool,
      /// Whether `VK_EXT_queue_family_foreign` is enabled, which a dma-buf's export needs.
      pub(crate) foreign: bool,
      /// Whether `VK_EXT_image_drm_format_modifier` is enabled, which a dma-buf's surface in place
-@@ -215,6 +226,12 @@ impl Exports {
+@@ -215,6 +222,10 @@ impl Exports {
              shared_dmabuf_enabled: AtomicBool::new(false),
              #[cfg(any(target_os = "android", target_os = "linux"))]
              hosting: std::sync::OnceLock::new(),
@@ -81,12 +74,10 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..93377b35c5a50c2de5dc1f7493a7cc86
 +            exporting: std::sync::OnceLock::new(),
 +            #[cfg(all(test, target_os = "linux"))]
 +            hosts_none: AtomicBool::new(false),
-+            #[cfg(all(test, target_os = "linux"))]
-+            lists_none_cached: AtomicBool::new(false),
              foreign: enabled(ash::ext::queue_family_foreign::NAME),
              modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
              #[cfg(unix)]
-@@ -254,18 +271,25 @@ impl Exports {
+@@ -254,18 +265,25 @@ impl Exports {
  
      /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF`.
      pub(crate) fn shared_dmabuf(&self) -> bool {
@@ -115,7 +106,7 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..93377b35c5a50c2de5dc1f7493a7cc86
              // As the export's probe asks: a consumer of Shared memory that is not coherent keeps
              // the copies it makes for it.
              match core.shared_coherent() {
-@@ -277,7 +301,20 @@ impl Exports {
+@@ -277,7 +295,20 @@ impl Exports {
                  "no dma-buf export; imported from the host's own memory in memory type {}",
                  hosting.memory_type()
              ),
@@ -127,7 +118,7 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..93377b35c5a50c2de5dc1f7493a7cc86
 +                    false => Err("the device's Shared memory is not coherent".to_owned()),
 +                }) {
 +                    Ok(exporting) => format!(
-+                        "{none}; exported as opaque fds that map, in memory type {}: {}",
++                        "{none}; exported as opaque fds that map, in memory type {}, {}",
 +                        exporting.memory_type(),
 +                        exporting.how()
 +                    ),
@@ -137,7 +128,7 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..93377b35c5a50c2de5dc1f7493a7cc86
          };
          #[cfg(not(any(target_os = "android", target_os = "linux")))]
          let found = {
-@@ -298,6 +335,25 @@ impl Exports {
+@@ -298,6 +329,15 @@ impl Exports {
          None
      }
  
@@ -150,20 +141,10 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..93377b35c5a50c2de5dc1f7493a7cc86
 +        None
 +    }
 +
-+    /// Whether the buffer of a Shared pool allocation exported as an opaque fd is made as an
-+    /// exported one ([`crate::hosted::Exporting::listed`]).
-+    pub(crate) fn opaque_listed(&self) -> bool {
-+        #[cfg(any(target_os = "android", target_os = "linux"))]
-+        if let Some(Ok(exporting)) = self.exporting.get() {
-+            return exporting.listed();
-+        }
-+        true
-+    }
-+
      /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds.
      /// Returns `true` when the startup probe passed and exporting is now enabled.
      pub(crate) fn enable_shared_dmabuf(&self) -> bool {
-@@ -318,7 +374,7 @@ impl Exports {
+@@ -318,7 +358,7 @@ impl Exports {
          if let Some(hosting) = self.hosts() {
              return Some(hosting.memory_type());
          }
@@ -173,10 +154,10 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..93377b35c5a50c2de5dc1f7493a7cc86
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/hosted.rs b/crates/metal2vulkan-runtime/src/hosted.rs
-index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cada442253e 100644
+index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..4daf07d614a47e6a52db08f2a5f93f30aa928413 100644
 --- a/crates/metal2vulkan-runtime/src/hosted.rs
 +++ b/crates/metal2vulkan-runtime/src/hosted.rs
-@@ -16,6 +16,14 @@
+@@ -16,6 +16,11 @@
  //! through the mapping, and into one whose lines the CPU has just read ([`agrees`]). A device
  //! that fails is one with no such blocks, and why is in
  //! [`Device::shared_dmabuf_report`](crate::Device::shared_dmabuf_report).
@@ -184,14 +165,11 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
 +//! Where no such memory is found, one way is left: the driver's own memory, exported as an opaque
 +//! fd ([`Exporting`]). Vulkan says nothing of what that fd is, so nothing of mapping it: on Android
 +//! and Linux drivers give the file behind the memory. The device is asked the same of a mapping of
-+//! it, and whether the driver's own mapping and that one are of the same bytes. Qualcomm's lists for
-+//! an exported buffer only memory the CPU reads past its caches, a read of which takes many times as
-+//! long, though the guest reads its Shared buffers as Metal's, which are cached. So the type of the
-+//! device's own Shared memory is tried first there, for a buffer not made as an exported one.
++//! it, and whether the driver's own mapping and that one are of the same bytes.
  
  use crate::error::Error;
  use crate::floor;
-@@ -113,8 +121,9 @@ impl Hosted {
+@@ -113,8 +118,9 @@ impl Hosted {
      }
  }
  
@@ -203,7 +181,7 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
      // SAFETY: a new mapping of a file, at an address the kernel picks.
      let at = unsafe {
          libc::mmap(
-@@ -123,7 +132,7 @@ fn map(fd: &OwnedFd, len: usize) -> Option<NonNull<u8>> {
+@@ -123,7 +129,7 @@ fn map(fd: &OwnedFd, len: usize) -> Option<NonNull<u8>> {
              libc::PROT_READ | libc::PROT_WRITE,
              libc::MAP_SHARED,
              fd.as_raw_fd(),
@@ -212,7 +190,7 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
          )
      };
      match at == libc::MAP_FAILED {
-@@ -355,7 +364,7 @@ impl Hosting {
+@@ -355,7 +361,7 @@ impl Hosting {
          if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
              return Err(out_of_memory("ftruncate"));
          }
@@ -221,7 +199,7 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
          let mut hosted = Hosted {
              fd: Arc::new(fd),
              map,
-@@ -399,7 +408,7 @@ impl Hosting {
+@@ -399,7 +405,7 @@ impl Hosting {
                  let end = unsafe { libc::lseek64(fd.as_raw_fd(), 0, libc::SEEK_END) };
                  end >= len as i64
              })
@@ -230,7 +208,7 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
              .ok_or_else(|| out_of_memory("AHardwareBuffer_sendHandleToUnixSocket"))?;
          Ok(Hosted {
              fd: Arc::new(fd),
-@@ -412,6 +421,288 @@ impl Hosting {
+@@ -412,6 +418,237 @@ impl Hosting {
      }
  }
  
@@ -239,15 +217,11 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
 +pub(crate) struct Exporting {
 +    /// The memory type every allocation is made in, which is host-visible and coherent.
 +    memory_type: u32,
-+    /// Whether the driver lists that type for a buffer made as an exported one
-+    /// (`VkExternalMemoryBufferCreateInfo`), as each allocation's then is. Where it does not, the
-+    /// buffer is made without: past what Vulkan promises
-+    /// (VUID-VkBindBufferMemoryInfo-memory-02726), and so only as the device itself has shown it to
-+    /// work.
-+    listed: bool,
-+    /// How fast the CPU read the probe's bytes through the file, in MiB/s, and what was tried
-+    /// before, in words.
-+    how: String,
++    /// The memory types the driver lists for such a buffer, as its `memoryTypeBits`.
++    listed: u32,
++    /// How fast the CPU read the probe's bytes through the file, in MiB/s: a type past its caches
++    /// (Qualcomm's for these buffers) takes the guest's reads much longer than its writes.
++    speed: u64,
 +}
 +
 +impl Exporting {
@@ -255,106 +229,57 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
 +        self.memory_type
 +    }
 +
-+    /// Whether each allocation's buffer is made as an exported one.
-+    pub(crate) fn listed(&self) -> bool {
-+        self.listed
++    /// What was found of it, in words.
++    pub(crate) fn how(&self) -> String {
++        let Exporting { listed, speed, .. } = self;
++        format!("of the {listed:#x} its buffers take, read by the CPU at {speed} MiB/s")
 +    }
 +
-+    /// How fast the CPU reads it, and what was tried before, in words.
-+    pub(crate) fn how(&self) -> &str {
-+        &self.how
-+    }
-+
-+    /// Whether `core`'s device exports such memory, tried: in the type of its own Shared memory,
-+    /// which is cached, else in a coherent one the driver lists for an exported buffer. Err: what
-+    /// kept the device from each, in words.
++    /// Whether `core`'s device exports such memory, tried: a buffer's made, exported, mapped by its
++    /// fd, and shown to the CPU and the GPU in turn. Err: what kept the device from it, in words.
 +    pub(crate) fn of(core: &crate::device::Core) -> Result<Exporting, String> {
++        const OPAQUE: vk::ExternalMemoryHandleTypeFlags =
++            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
 +        use vk::MemoryPropertyFlags as Is;
++        let device = &core.device;
 +        if !core.exports.offers(crate::ExportHandle::OpaqueFd) {
 +            return Err("no opaque fd is exported".to_owned());
 +        }
++        let failed = |call: &'static str| move |e: vk::Result| format!("{call}: {e:?}");
 +        // SAFETY: the instance's own physical device.
 +        let types =
 +            unsafe { (core.instance.vk()).get_physical_device_memory_properties(core.physical) };
-+        let bits = Self::bits(core)?;
-+        let ours = core.memory_type(crate::MemoryClass::Shared);
-+        #[allow(unused_mut)]
-+        let mut lists_ours = bits & (1 << ours) != 0;
-+        #[cfg(all(test, target_os = "linux"))]
-+        if (core.exports.lists_none_cached).load(std::sync::atomic::Ordering::Acquire) {
-+            lists_ours = false;
-+        }
-+        let other = memory_type(bits, u32::MAX, &types).filter(|&at| {
-+            (types.memory_types[at as usize].property_flags)
-+                .contains(Is::HOST_VISIBLE | Is::HOST_COHERENT)
-+        });
-+        let ways = match lists_ours {
-+            true => [Some((ours, true)), None],
-+            false => [Some((ours, false)), other.map(|at| (at, true))],
-+        };
-+        let mut before = format!("the driver lists memory types {bits:#x} for it");
-+        for (memory_type, listed) in ways.into_iter().flatten() {
-+            match Self::tried(core, memory_type, listed) {
-+                Ok(speed) => {
-+                    let how = format!("the CPU reads it at {speed} MiB/s; {before}");
-+                    return Ok(Exporting {
-+                        memory_type,
-+                        listed,
-+                        how,
-+                    });
-+                }
-+                Err(why) => before = format!("{before}; not type {memory_type}: {why}"),
-+            }
-+        }
-+        Err(before)
-+    }
-+
-+    /// The memory types the driver lists for a buffer whose memory is exported so.
-+    fn bits(core: &crate::device::Core) -> Result<u32, String> {
-+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(OPAQUE);
-+        let info = vk::BufferCreateInfo::default()
-+            .push_next(&mut external)
-+            .size(PROBE_LEN)
-+            .usage(floor::BUFFER_USAGE)
-+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-+        let question = vk::DeviceBufferMemoryRequirements::default().create_info(&info);
-+        let mut answer = vk::MemoryRequirements2::default();
-+        // SAFETY: the device is live and exports the handle for these usages.
-+        unsafe { (core.device).get_device_buffer_memory_requirements(&question, &mut answer) };
-+        match answer.memory_requirements.memory_type_bits {
-+            0 => Err("the driver lists no memory type for it".to_owned()),
-+            bits => Ok(bits),
-+        }
-+    }
-+
-+    /// Whether memory of type `index` is such, a buffer's made as an exported one where `listed`:
-+    /// it is made, exported, mapped by its fd, and shown to the CPU and the GPU in turn. How fast
-+    /// the CPU reads it through the fd, in MiB/s. Err: what kept the device from it, in words.
-+    fn tried(core: &crate::device::Core, index: u32, listed: bool) -> Result<u64, String> {
-+        let device = &core.device;
-+        let failed = |call: &'static str| move |e: vk::Result| format!("{call}: {e:?}");
 +        let (mut buffer, mut memory) = (vk::Buffer::null(), vk::DeviceMemory::null());
 +        let mut mapped = None;
-+        let mut run = || -> Result<u64, (String, bool)> {
++        let mut run = || -> Result<Exporting, (String, bool)> {
 +            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(OPAQUE);
 +            let info = vk::BufferCreateInfo::default()
++                .push_next(&mut external)
 +                .size(PROBE_LEN)
 +                .usage(floor::BUFFER_USAGE)
 +                .sharing_mode(vk::SharingMode::EXCLUSIVE);
-+            let info = match listed {
-+                true => info.push_next(&mut external),
-+                false => info,
-+            };
 +            let on = |call| move |e| (failed(call)(e), true);
 +            // SAFETY: the device is live and exports the handle for these usages; each object is
 +            // used as it was made, and bound once.
 +            unsafe {
 +                buffer = (device.create_buffer(&info, None)).map_err(on("vkCreateBuffer"))?;
 +                let needs = device.get_buffer_memory_requirements(buffer);
-+                let bits = needs.memory_type_bits;
-+                if bits & (1 << index) == 0 {
-+                    return Err((format!("the buffer takes {bits:#x}"), true));
-+                }
++                let ours = core.memory_type(crate::MemoryClass::Shared);
++                let index = match needs.memory_type_bits & (1 << ours) != 0 {
++                    true => Some(ours),
++                    false => memory_type(needs.memory_type_bits, u32::MAX, &types),
++                };
++                let coherent = Is::HOST_VISIBLE | Is::HOST_COHERENT;
++                let index = index
++                    .filter(|&at| {
++                        types.memory_types[at as usize]
++                            .property_flags
++                            .contains(coherent)
++                    })
++                    .ok_or_else(|| {
++                        let bits = needs.memory_type_bits;
++                        (format!("no coherent memory type of {bits:#x}"), true)
++                    })?;
 +                let mut flags = memory::payload_flags();
 +                let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(OPAQUE);
 +                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
@@ -385,8 +310,13 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
 +                })?;
 +                mapped = Some(at);
 +                one(drivers.as_ptr().cast(), at.as_ptr().cast()).map_err(|why| (why, true))?;
-+                agrees(core, buffer, at)?;
-+                Ok(speed(at))
++                agrees(core, buffer, at)
++                    .map_err(|(why, idle)| (format!("{why}, in memory type {index}"), idle))?;
++                Ok(Exporting {
++                    memory_type: index,
++                    listed: needs.memory_type_bits,
++                    speed: speed(at),
++                })
 +            }
 +        };
 +        let judged = run();
@@ -406,14 +336,11 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
 +    }
 +}
 +
-+/// The handle type of [`Exporting`]'s files.
-+const OPAQUE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
-+
-+/// How fast the CPU reads the [`PROBE_LEN`] bytes at `at`, in MiB/s: the best of three times, as
-+/// the first brings them to its caches, where it may.
++/// How fast the CPU reads the [`PROBE_LEN`] bytes mapped at `at`, in MiB/s: the best of three
++/// times, as the first brings them to its caches, where it may.
 +fn speed(at: NonNull<u8>) -> u64 {
 +    let words = PROBE_LEN as usize / size_of::<u64>();
-+    let best = (0..3).map(|_| {
++    let times = (0..3).map(|_| {
 +        let began = std::time::Instant::now();
 +        // SAFETY: the caller's mapping, of that many bytes.
 +        let sum = (0..words).fold(0u64, |sum, word| {
@@ -422,8 +349,8 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
 +        std::hint::black_box(sum);
 +        began.elapsed().as_nanos().max(1)
 +    });
-+    let nanos = best.min().unwrap_or(1);
-+    u64::try_from(u128::from(PROBE_LEN) * 1_000_000_000 / nanos >> 20).unwrap_or(u64::MAX)
++    let nanos = times.min().unwrap_or(1);
++    u64::try_from((u128::from(PROBE_LEN) * 1_000_000_000 / nanos) >> 20).unwrap_or(u64::MAX)
 +}
 +
 +/// Where in the file behind `fd`, an opaque fd of the driver's, the `len` bytes the driver maps at
@@ -519,7 +446,7 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
  /// Whether the GPU sees what the CPU writes through `map`, the mapping behind `buffer`, and the
  /// CPU what the GPU writes, with the barriers of coherent memory alone: twice, as lines the CPU
  /// holds from the first time are what would hide the GPU's second writes. Err: which side did not,
-@@ -500,9 +791,6 @@ fn agrees(
+@@ -500,9 +737,6 @@ fn agrees(
              let words = PROBE_LEN as usize / size_of::<u64>();
              let ours = map.as_ptr().cast::<u64>();
              let theirs = shown.cast::<u64>();
@@ -530,7 +457,7 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..14101580524b0560f97ac9a791ec6cad
                  (0..words).for_each(|word| at.add(word).write_volatile(mark(round, word)));
              };
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 15a70765efe28037787130311c2e84e871fab3fb..5bf39cf1ff9d618f53de78103eadb60f19c87741 100644
+index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f5c0335b8 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -717,7 +717,8 @@ impl Memory {
@@ -597,15 +524,6 @@ index 15a70765efe28037787130311c2e84e871fab3fb..5bf39cf1ff9d618f53de78103eadb60f
      let mut info = vk::BufferCreateInfo::default()
          .flags(create)
          .size(len)
-@@ -4828,7 +4837,7 @@ fn make_allocation(
-     if replay.is_some() {
-         info = info.push_next(&mut buffer_at);
-     }
--    if export_dmabuf {
-+    if export_dmabuf && (!opaque || core.exports.opaque_listed()) {
-         info = info.push_next(&mut external_buf);
-     }
-     // SAFETY: the device is live, and the create info valid: `len` is at most its
 @@ -4840,6 +4849,7 @@ fn make_allocation(
      let mut flags = vk::MemoryAllocateFlagsInfo::default()
          .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | allocate);
@@ -682,7 +600,7 @@ index 15a70765efe28037787130311c2e84e871fab3fb..5bf39cf1ff9d618f53de78103eadb60f
                  hosted: None,
                  device_local: true,
 diff --git a/crates/metal2vulkan-runtime/src/tests/hosted.rs b/crates/metal2vulkan-runtime/src/tests/hosted.rs
-index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..2497f750ed2831ce56094856ab44ed10b02422d3 100644
+index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..aa8037796dd2bd7410bd2fc72883fd50554e45d4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/hosted.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/hosted.rs
 @@ -3,6 +3,7 @@
@@ -693,7 +611,7 @@ index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..2497f750ed2831ce56094856ab44ed10
  
  #[cfg(all(target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
  mod on_device {
-@@ -59,44 +60,72 @@ mod on_device {
+@@ -59,44 +60,56 @@ mod on_device {
      #[test]
      fn shared_blocks_of_hosted_memory_are_one_with_their_files() {
          each_device(Label::HostedBlocks, |name, _, device| {
@@ -747,22 +665,6 @@ index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..2497f750ed2831ce56094856ab44ed10
          });
      }
 +
-+    /// The same where the driver lists the device's Shared memory type for no exported buffer: each
-+    /// allocation's is made as a plain one, in that type all the same.
-+    #[test]
-+    fn shared_blocks_of_opaque_fds_keep_the_devices_shared_type() {
-+        each_device(Label::OpaqueBlocksUnlisted, |name, _, device| {
-+            let exports = &device.core().exports;
-+            (exports.hosts_none).store(true, std::sync::atomic::Ordering::Release);
-+            (exports.lists_none_cached).store(true, std::sync::atomic::Ordering::Release);
-+            are_one_with_their_files(name, &device, "exported as opaque fds that map");
-+            assert!(!exports.opaque_listed(), "{name}");
-+            let ours = device.core().memory_type(MemoryClass::Shared);
-+            assert_eq!(exports.shared_dmabuf_memory_type(), Some(ours), "{name}");
-+            eprintln!("{}", device.shared_dmabuf_report());
-+        });
-+    }
-+
 +    fn are_one_with_their_files(name: &str, device: &Device, way: &str) {
 +        let report = device.shared_dmabuf_report();
 +        assert!(report.contains("no dma-buf export"), "{report}");
@@ -804,15 +706,14 @@ index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..2497f750ed2831ce56094856ab44ed10
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index f9cf79042bcba6603ad3ff35f07aafd4b431e1e9..c1b69a4ad9a4a554110990320d6f397c6a3869ca 100644
+index f9cf79042bcba6603ad3ff35f07aafd4b431e1e9..8776ee0397ab1e6cc0d2cae185a939f4c452423d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -696,6 +696,8 @@ labels! {
+@@ -696,6 +696,7 @@ labels! {
      HostLimitShared = "host_limit_shared",
      HostLimitSpill = "host_limit_spill",
      HostedBlocks = "hosted_blocks",
 +    OpaqueBlocks = "opaque_blocks",
-+    OpaqueBlocksUnlisted = "opaque_blocks_unlisted",
      HostMake = "host_make",
      HostShortBuffer = "host_short_buffer",
      IcbCaches = "icb_caches",
