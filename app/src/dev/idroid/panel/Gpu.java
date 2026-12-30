@@ -1077,6 +1077,8 @@ final class Gpu {
                 && !a[5].isEmpty() && a[5].equals(b[5]);
     }
 
+    private static final String DRIVER_CACHE = "pipelines-[0-9a-f]{64}(-[0-9a-f]{16})?|recent-[0-9a-f]{64}";
+
     private static void resetCaches(File dir, boolean keepDriver) throws IOException {
         File cacheDir = new File(dir, ".cache");
         if (!Files.notExists(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS)
@@ -1093,7 +1095,9 @@ final class Gpu {
             boolean kept = false;
             for (File child : children) {
                 // 只保留顶层驱动缓存。metal2vulkan 加载前会检查完整的 32 字节 Vulkan 头和内容。
-                if (keepDriver && child.getName().matches("pipelines-[0-9a-f]{64}")
+                // Its parts are named by the header and a number, the list of their use by the
+                // header alone (metal2vulkan-runtime's cache.rs, part_name and recent_name).
+                if (keepDriver && child.getName().matches(DRIVER_CACHE)
                         && Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS))
                     kept = true;
                 else

@@ -28,8 +28,11 @@ Two changes address this:
 
 Resetting the translator store protects against a lowering change that missed a
 `SEMANTICS_VERSION` bump. On the same Android build an APK update can keep the driver's
-top-level `pipelines-<64 hex digits>` files. The driver keys pipelines by the full create
-info. metal2vulkan checks the blob and the driver's 32-byte cache header (including its
+top-level files: the parts `pipelines-<64 hex digits>-<16 hex digits>`, the list of their use
+`recent-<64 hex digits>`, and an earlier runtime's `pipelines-<64 hex digits>`. The rule
+(`Gpu.DRIVER_CACHE`) has to follow the names metal2vulkan-runtime's `cache.rs` gives them: it
+once knew the last form alone, and every update then compiled every shader again. The driver
+keys pipelines by the full create info. metal2vulkan checks the blob and the driver's 32-byte cache header (including its
 UUID) before using it. This can save a driver compile even on the first upgrade from a
 version that recorded no creates. A system update or missing cache identity still clears
 the whole directory. Both paths request replay.

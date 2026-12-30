@@ -365,14 +365,17 @@ public class GpuDriverTest {
         File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
         File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
         File records = ShaderPrecompile.dir(home), force = new File(records, "force");
-        String name = String.format("pipelines-%064x", 1);
+        String name = String.format("pipelines-%064x-%016x", 1, 2), recent = String.format("recent-%064x", 1);
+        String whole = String.format("pipelines-%064x", 1);  // an earlier runtime's one file
         String old = "v2|old.apk|1:2|3:4|5:6|system", now = "v2|new.apk|7:8|9:0|5:6|system";
         String key = java.util.Base64.getEncoder().encodeToString(new byte[32]);
         File blob = new File(rt, name);
         Files.createDirectories(new File(rt, "g1").toPath());
         Files.createDirectories(mesa.toPath());
         Files.write(blob.toPath(), new byte[] { 42 });
-        Files.createFile(new File(rt, name + ".tmp").toPath());
+        for (String kept : Arrays.asList(recent, whole)) Files.createFile(new File(rt, kept).toPath());
+        for (String odd : Arrays.asList(name + ".tmp", name + "0", whole + "-", recent + "-1", "state"))
+            Files.createFile(new File(rt, odd).toPath());
         Files.createFile(new File(rt, "g1/" + name).toPath());
         Files.createFile(new File(mesa, name).toPath());
         Files.createDirectory(new File(rt, name.replace('1', '2')).toPath());
@@ -380,7 +383,9 @@ public class GpuDriverTest {
             Files.createSymbolicLink(new File(rt, name.replace('1', '3')).toPath(), blob.toPath());
         Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, "changed");
         if (!Arrays.equals(Files.readAllBytes(blob.toPath()), new byte[] { 42 })
-                || rt.list().length != 1 || mesa.exists() || !force.isFile())
+                || !new java.util.HashSet<>(Arrays.asList(rt.list()))
+                        .equals(new java.util.HashSet<>(Arrays.asList(name, recent, whole)))
+                || mesa.exists() || !force.isFile())
             throw new AssertionError("only regular top-level driver blobs survive a GPU update");
         for (List<String> previous : Arrays.asList(Arrays.asList(old + "-ota", key),
                 Arrays.asList("v1|old.apk|1:2|3:4|5:6|system", key), Arrays.asList("broken", key),
