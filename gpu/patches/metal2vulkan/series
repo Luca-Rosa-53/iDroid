@@ -124,3 +124,4 @@ Bound-no-index-of-a-runtime-array-by-its-one-element.patch
 Runtime-send-a-signal-whose-queue-only-waits-behind-.patch
 Runtime-import-Shared-pool-blocks-where-no-DMA_BUF-i.patch
 Runtime-export-Shared-pool-blocks-as-opaque-fds-wher.patch
+own_pixel-follow-the-occupancy-test-of-the-fetch-tai.patch

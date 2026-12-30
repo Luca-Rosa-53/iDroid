@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 12:36:35 +0000
+Subject: [PATCH] own_pixel: follow the occupancy test of the fetch tails
+
+"Track sampled and second-plane fetch-tail slots in the occupancy bitset"
+compares an element with the bound of the array and its tail, subtracts the
+array's elements, and picks the element and the words by selects of selects.
+The analysis of what a fragment reads at its own pixel knew the test as it
+was before, one select below 65536 or 131072, and took the rest for other
+uses of the element: on a device without nullDescriptor no slot was one read
+at the fragment's own pixel, and no read of an attachment took its input
+attachment.
+
+Follow the two bounds with a tail, the subtraction and a select whose results
+feed the test alone. An element that goes on to another image leaves its slot
+out as before, the tail's too.
+
+the_interface_states_the_textures_read_at_the_fragments_own_pixel and
+own_pixel_reads_take_their_colours_input_where_the_word_says_so fail without
+this and pass with it.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../src/spirv/requirements/own_pixel.rs       | 27 ++++++++++++++-----
+ .../src/spirv/requirements/own_pixel/tests.rs | 18 ++++++++++++-
+ 3 files changed, 39 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index d466c2389956ecc2382558ebcdcd2eabc04b1495..8d5d5c284aad511eedd1a049ac5a00425ee84bd7 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2730;
++pub const SEMANTICS_VERSION: u32 = 2731;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs b/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
+index ff3f8774f8be9ab950f2c162b50c38a0b528a871..ec128890d3375f437b520094db24cb9e425c26d0 100644
+--- a/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/own_pixel.rs
+@@ -59,8 +59,9 @@
+ //! slot. The ID's parts must go nowhere else: the member's pointer only to its load, the ID only to
+ //! an extract of its low word or of its word (the high word, which reads no texel) or, as loaded,
+ //! to that fold, and the low word only to an access chain's first index into such an array or to an
+-//! equality test (the slot's nil test), which reads no texel. The bounds comparison and a
+-//! select used solely for occupancy indexing and bit tests also read no texture. Any other use (a store, a copy,
++//! equality test (the slot's nil test), which reads no texel. The bounds comparisons, and the
++//! subtraction and the selects used solely for occupancy indexing and bit tests (the array's
++//! elements and its fetch tail's have words of their own), also read no texture. Any other use (a store, a copy,
+ //! arithmetic, a phi, another select, a call) leaves the slot out, as does a slot whose ID the
+ //! stage reads from its parameter block in place of its push block (`PushLoc::ArgumentTable`), or
+ //! whose levels a run of the array holds (`PushField::TextureLevelBase`, a storage slot read at its
+@@ -82,6 +83,7 @@ use crate::budget::Meter;
+ use crate::error::Error;
+ use crate::pipeline::interface::{PlacedField, PushLoc};
+ use crate::pipeline::sym::{HandleClass, PushField, ResourceKind, SlotClass, SlotRef};
++use crate::pipeline::{OCCUPANCY_PLANE_FETCH_BITS, OCCUPANCY_SAMPLED_FETCH_BITS};
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::Value;
+ use crate::spirv::ir::{
+@@ -103,6 +105,15 @@ const FRAMEBUFFER_BOUND: f32 = 65_535.0;
+ /// keeps the index.
+ const INDEX_BITS: u64 = 0xffff;
+ 
++/// The bounds an occupancy test compares an element with (`lower::texture`'s `occupancy_live`): the
++/// elements of an array, and those with its fetch tail's.
++const OCCUPANCY_BOUNDS: [u64; 4] = [
++    65_536,
++    131_072,
++    65_536 + OCCUPANCY_PLANE_FETCH_BITS as u64,
++    131_072 + OCCUPANCY_SAMPLED_FETCH_BITS as u64,
++];
++
+ #[cfg(test)]
+ mod tests;
+ 
+@@ -323,9 +334,12 @@ pub fn own_pixel_textures(
+                                 ..
+                             } if *a == v => {
+                                 matches!(m.value(*b)?.origin, ValueOrigin::Const(c)
+-                                    if m.consts().scalar_bits(c).is_some_and(|bits| matches!(bits.0, 65_536 | 131_072)))
++                                    if m.consts().scalar_bits(c).is_some_and(|bits| OCCUPANCY_BOUNDS.contains(&bits.0)))
+                             }
+-                            Inst::Select { .. } => n
++                            Inst::Select { .. }
++                            | Inst::Binary {
++                                op: BinOp::ISub, ..
++                            } => n
+                                 .result
+                                 .is_some_and(|r| other_uses.get(r.index()) == Some(&0)),
+                             _ => false,
+@@ -418,8 +432,9 @@ fn occupancy_other_uses(
+                 } => {
+                     n.inst.for_each_value(|v| discount(&mut uses, v));
+                 }
+-                Inst::Binary {
+-                    op: BinOp::IAdd | BinOp::ShiftRightLogical | BinOp::BitwiseAnd,
++                Inst::Select { .. }
++                | Inst::Binary {
++                    op: BinOp::IAdd | BinOp::ISub | BinOp::ShiftRightLogical | BinOp::BitwiseAnd,
+                     ..
+                 } if n.result.is_some_and(|r| uses.get(r.index()) == Some(&0)) => {
+                     n.inst.for_each_value(|v| discount(&mut uses, v));
+diff --git a/crates/metal2vulkan/src/spirv/requirements/own_pixel/tests.rs b/crates/metal2vulkan/src/spirv/requirements/own_pixel/tests.rs
+index d6cbcb5aa6233f09bdc460efea0003c87d16735b..588f5593a689c88cb61be20bd8347d40a740e124 100644
+--- a/crates/metal2vulkan/src/spirv/requirements/own_pixel/tests.rs
++++ b/crates/metal2vulkan/src/spirv/requirements/own_pixel/tests.rs
+@@ -175,6 +175,8 @@ enum Identity {
+     NextElement,
+     /// A bounded element used for both metadata and a different image access.
+     EscapedGuard,
++    /// Its place in the array's fetch tail, used for both metadata and a different image access.
++    EscapedTail,
+     /// Its low word loaded through an access chain into its member's words, which indexes the
+     /// array for the fetch.
+     Within,
+@@ -260,7 +262,7 @@ fn identity_module(how: Identity, conversion: Saturation) -> TypedModule {
+             images,
+         )
+         .expect("array");
+-    let occupancy = (how == Identity::EscapedGuard).then(|| {
++    let occupancy = matches!(how, Identity::EscapedGuard | Identity::EscapedTail).then(|| {
+         crate::memory::views::declare_at(
+             &mut b,
+             ResourceSlot {
+@@ -344,6 +346,7 @@ fn identity_module(how: Identity, conversion: Saturation) -> TypedModule {
+         | Identity::Stored
+         | Identity::NextElement
+         | Identity::EscapedGuard
++        | Identity::EscapedTail
+         | Identity::Within => id0,
+     };
+     let mut low0 = low_word(&mut f, id0);
+@@ -400,6 +403,18 @@ fn identity_module(how: Identity, conversion: Saturation) -> TypedModule {
+             let other = element(&mut f, word);
+             f.fetch(other, coord, &ops).expect("other fetch");
+         }
++        Identity::EscapedTail => {
++            let cap = scalar(&mut f, u32_, 131_072);
++            let tail = f.binary(BinOp::ISub, low0, cap).expect("in the tail");
++            let five = scalar(&mut f, u32_, 5);
++            let word = f
++                .binary(BinOp::ShiftRightLogical, tail, five)
++                .expect("word");
++            crate::memory::views::read_word(&mut f, occupancy.expect("occupancy"), word)
++                .expect("read");
++            let other = element(&mut f, tail);
++            f.fetch(other, coord, &ops).expect("other fetch");
++        }
+         Identity::NextElement => {
+             let next = f.binary(BinOp::IAdd, low0, one).expect("next");
+             let next = element(&mut f, next);
+@@ -441,6 +456,7 @@ fn under_the_identity_domains_a_slots_element_is_its_binding() {
+         (Identity::Stored, &[][..], &[1][..]),
+         (Identity::NextElement, &[][..], &[1][..]),
+         (Identity::EscapedGuard, &[][..], &[1][..]),
++        (Identity::EscapedTail, &[][..], &[1][..]),
+         (Identity::Within, &[][..], &[1][..]),
+         (Identity::Folded, &[][..], &[0, 1][..]),
+         (Identity::FoldedSwapped, &[][..], &[0, 1][..]),
