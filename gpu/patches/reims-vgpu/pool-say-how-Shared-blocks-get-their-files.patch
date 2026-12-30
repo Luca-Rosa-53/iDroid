@@ -17,10 +17,10 @@ Signed-off-by: Claude <noreply@anthropic.com>
  3 files changed, 20 insertions(+)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 214ba7b182cf14173527d0df50ce05094ec988af..dcb276d74a2fac1b693399425e5960ae8477160f 100644
+index 9095c47c41cd9d38f0f23177d01c7efea691603d..987b766ab919c201dff8294cc127fceb7a2b8ac3 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -1088,6 +1088,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+@@ -1026,6 +1026,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
              let block_source = platform.block_source(&gpu_device);
              // The guest's Shared pool, its blocks the source's. Its range is what the GPU's
              // memory heaps hold, at most the guest's RAM, of the addresses the host can give.
@@ -38,10 +38,10 @@ index 214ba7b182cf14173527d0df50ce05094ec988af..dcb276d74a2fac1b693399425e5960ae
                  Some((_, host))
                      if host.add_fd.is_some()
 diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
-index 5ba166905b809e7c273a2459e001bebed43143eb..876fff3140256e8559c0b35a876c67b009e726a0 100644
+index 7c1362960623947cf67c03f350ce32390804decf..854c047f25585c3fcc8fbbed7fd51989d6a30712 100644
 --- a/crates/reims-vgpu/src/pool.rs
 +++ b/crates/reims-vgpu/src/pool.rs
-@@ -484,6 +484,12 @@ pub trait BlockSource: Send + Sync {
+@@ -583,6 +583,12 @@ pub trait BlockSource: Send + Sync {
          false
      }
  
@@ -55,10 +55,10 @@ index 5ba166905b809e7c273a2459e001bebed43143eb..876fff3140256e8559c0b35a876c67b0
      /// returning whether export is enabled.
      fn enable_shared_dmabuf(&self) -> bool {
 diff --git a/crates/reims-vgpu/src/pool/rt_blocks.rs b/crates/reims-vgpu/src/pool/rt_blocks.rs
-index d5e9bdcaa853e34f2596d68af182f4718fe11a2f..0f78c367c52a71d3dce19c319674df95da65a76f 100644
+index a44ece620bb3e886ed7b43fff4d90ea40319b1e7..32b48f0527ac8e80cd8256d4fd7eaea8709d7b0d 100644
 --- a/crates/reims-vgpu/src/pool/rt_blocks.rs
 +++ b/crates/reims-vgpu/src/pool/rt_blocks.rs
-@@ -244,6 +244,10 @@ impl BlockSource for RtBlocks {
+@@ -279,6 +279,10 @@ impl BlockSource for RtBlocks {
          self.device.rt().exports_shared_dmabuf()
      }
  

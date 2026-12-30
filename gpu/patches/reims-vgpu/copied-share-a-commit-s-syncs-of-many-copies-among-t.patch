@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Sat, 26 Dec 2026 03:41:09 +0000
+Date: Wed, 30 Dec 2026 02:42:19 +0000
 Subject: [PATCH] copied: share a commit's syncs of many copies among threads
 
 Where the driver imports no host memory, each buffer or heap over guest
@@ -27,16 +27,16 @@ Compares of 4 MiB blocks, 4-CPU x86_64 Linux, one worker: 16 MiB a commit
 Upstream-Status: Pending
 Signed-off-by: Claude <noreply@anthropic.com>
 ---
- .../src/rt_platform/copied.rs                 | 183 ++++++++---
+ .../src/rt_platform/copied.rs                 | 204 +++++++++---
  .../src/rt_platform/copied/pool.rs            | 294 ++++++++++++++++++
- 2 files changed, 438 insertions(+), 39 deletions(-)
+ 2 files changed, 456 insertions(+), 42 deletions(-)
  create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/copied/pool.rs
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef716217c27 100644
+index 3e34b0de59e39f1292c2907306ed9ebd9b084819..59483caf4725c6adebfbb9cc65c08905dd5baae2 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-@@ -207,6 +207,11 @@
+@@ -217,6 +217,11 @@
  //!   on is read again, as work still in flight may write the copy meanwhile (`first_diff_words`,
  //!   `Copied::merge_back`). Only a chunk that differs is compared a word and then a byte at a
  //!   time, and stored byte by byte where not all of a word's bytes change.
@@ -48,16 +48,16 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
  //! - **Writes dropped** where the copy is of pages whose GPU writes Metal drops ([`Kind::Drops`]:
  //!   pages their process maps read-only, `super::buffer`'s docs, "Read-only memory"): nothing is
  //!   ever written into the pages, and the copy has no base. A commit whose uses can write the copy
-@@ -276,6 +281,8 @@ use super::RtPlatform;
- use super::buffer::RtBuffer;
+@@ -286,6 +291,8 @@ use super::buffer::RtBuffer;
  use super::heap::RtHeap;
+ use super::tiled::Tiled;
  
 +mod pool;
 +
  /// The code whose count is the bytes the CPU changed in copied pages whose GPU writes reach them
  /// that commits wrote into their copies ([`copy_in`]).
  pub const IN_BYTES_CODE: &str = "rt-copied-in-bytes";
-@@ -414,10 +421,15 @@ pub const DECLARATIONS_CODE: &str = "rt-copied-escaped-declarations";
+@@ -386,10 +393,14 @@ pub const DECLARATIONS_CODE: &str = "rt-copied-escaped-declarations";
  /// [`DECLARATIONS_CODE`]'s count is a sum over.
  pub const DECLARING_COMMITS_CODE: &str = "rt-copied-escaped-declaring-commits";
  
@@ -67,14 +67,13 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
 +
  /// The counters of the codes the commits and the completions count at each sync, with no lock
  /// (`crate::answer::Counter`): [`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`],
- /// [`WHY_COMMITS_CODES`], [`WHY_BYTES_CODES`], [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`],
--/// [`SYNC_NS_CODE`], [`MERGE_NS_CODE`], [`DECLARATIONS_CODE`] and [`DECLARING_COMMITS_CODE`].
-+/// [`SYNC_NS_CODE`], [`MERGE_NS_CODE`], [`DECLARATIONS_CODE`], [`DECLARING_COMMITS_CODE`] and
-+/// [`SHARED_COMMITS_CODE`].
+ /// [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`], [`SYNC_NS_CODE`], [`MERGE_NS_CODE`],
+-/// [`DECLARATIONS_CODE`] and [`DECLARING_COMMITS_CODE`].
++/// [`DECLARATIONS_CODE`], [`DECLARING_COMMITS_CODE`] and [`SHARED_COMMITS_CODE`].
  static COMMITS: [Counter; KINDS] = Counter::each(COMMITS_CODES);
  static BYTES: [Counter; KINDS] = Counter::each(BYTES_CODES);
  static NS: [Counter; KINDS] = Counter::each(NS_CODES);
-@@ -429,6 +441,12 @@ static SYNC_NS: Counter = Counter::new(SYNC_NS_CODE);
+@@ -399,6 +410,12 @@ static SYNC_NS: Counter = Counter::new(SYNC_NS_CODE);
  static MERGE_NS: Counter = Counter::new(MERGE_NS_CODE);
  static DECLARATIONS: Counter = Counter::new(DECLARATIONS_CODE);
  static DECLARING_COMMITS: Counter = Counter::new(DECLARING_COMMITS_CODE);
@@ -87,7 +86,7 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
  
  /// The bytes a sync compares at a time.
  pub(super) const CHUNK: usize = 4096;
-@@ -929,6 +947,12 @@ impl CopyUse {
+@@ -1064,6 +1081,12 @@ impl CopyUse {
      fn is_written(&self) -> bool {
          self.writes_live && !self.writes.is_empty()
      }
@@ -100,7 +99,7 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
  }
  
  /// The most disjoint runs of chunks a command buffer keeps for each of a copy's reads
-@@ -1559,6 +1583,7 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+@@ -1755,6 +1778,7 @@ fn sync_in_part(
      let clock = crate::os::OsClock::new();
      let began = clock.now_mono();
      let mut tally = Tally::default();
@@ -108,7 +107,7 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
      for u in copies {
          if matches!(u.copied.kind, Kind::Unchanging { .. }) {
              tally.kinds[kind_at(u.copied.kind)].0 = true;
-@@ -1568,51 +1593,66 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+@@ -1764,55 +1788,80 @@ fn sync_in_part(
          if u.reads.is_empty() && u.writes.is_empty() {
              continue;
          }
@@ -117,12 +116,15 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
 +    let reached = uses
 +        .iter()
 +        .fold(0_usize, |all, (bytes, _)| all.saturating_add(*bytes));
-+    let tally = Mutex::new(tally);
++    let tally = Mutex::new((tally, Ok(())));
 +    let sync = |u: &CopyUse| {
          let at = clock.now_mono();
 -        // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
 -        // would see those bytes as CPU writes made during the submission.
--        let writes = u.is_written().then_some(&u.writes);
+-        let writes = match u.is_written() {
+-            true => Some((&u.writes, u.copied.room()?)),
+-            false => None,
+-        };
 -        let copied_in = if u.copied.kind == Kind::Merges {
 -            if let Some(part) = part_synced {
 -                if u.is_written() || u.had_named {
@@ -154,7 +156,11 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
 -                u.copied
 -                    .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
 +        let copied_in = sync_use(u, part_synced, record);
-+        tally.lock().note(&u.copied, copied_in, (&clock, at));
++        let mut all = tally.lock();
++        match copied_in {
++            Ok(bytes) => all.0.note(&u.copied, bytes, (&clock, at)),
++            Err(none) => all.1 = Err(none),
++        }
 +    };
 +    let shared = uses.len() > 1 && reached >= SHARED_BYTES && {
 +        // The longest first, so that no thread is left with one as the others end.
@@ -175,30 +181,40 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
 +    } else {
 +        uses.iter().for_each(|(_, u)| sync(u));
      }
-+    let tally = tally.into_inner();
++    let (tally, all) = tally.into_inner();
++    all?;
      tally.count(commit);
      synced(&IN_BYTES, tally.written, &clock, began);
+     Ok(())
  }
  
 +/// The copy in of one use of a copy ([`sync_in_part`]): the bytes written and the bytes gone
-+/// through.
-+fn sync_use(u: &CopyUse, part_synced: Option<&PartSynced>, record: bool) -> (u64, u64) {
++/// through. [`NoBase`] where a use that can write the copy finds no memory for its base, which
++/// [`sync_in_part`] took before.
++fn sync_use(
++    u: &CopyUse,
++    part_synced: Option<&PartSynced>,
++    record: bool,
++) -> Result<(u64, u64), NoBase> {
 +    // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
 +    // would see those bytes as CPU writes made during the submission.
-+    let writes = u.is_written().then_some(&u.writes);
++    let writes = match u.is_written() {
++        true => Some((&u.writes, u.copied.room()?)),
++        false => None,
++    };
 +    let all = || u.reads.chunks(&u.writes, u.copied.len);
 +    let Some(part) = part_synced.filter(|_| u.copied.kind == Kind::Merges) else {
-+        return u.copied.copy_in_use(all(), writes);
++        return Ok(u.copied.copy_in_use(all(), writes));
 +    };
 +    if u.is_written() || u.had_named {
 +        part.remove(&u.copied);
-+        return u.copied.copy_in_use(all(), writes);
++        return Ok(u.copied.copy_in_use(all(), writes));
 +    }
 +    let copied_in = match part.lookup(&u.copied) {
 +        Some(already) => {
 +            let missing = subtract_chunks(all(), &already);
 +            if missing.is_empty() {
-+                return (0, 0);
++                return Ok((0, 0));
 +            }
 +            u.copied.copy_in_use(missing.into_iter(), None)
 +        }
@@ -207,13 +223,13 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
 +    if record {
 +        part.record(&u.copied, &u.reads, &u.writes);
 +    }
-+    copied_in
++    Ok(copied_in)
 +}
 +
  /// Before rt writes `texture`'s bytes on the CPU outside any command buffer (`replaceRegion:`),
  /// where it lies over a copy: the chunks it lies over are synced as a commit's use that can
  /// write them syncs them, so each has its base, and the bytes written stay in the copy until a
-@@ -3321,6 +3361,71 @@ mod tests {
+@@ -3664,6 +3713,77 @@ mod tests {
          Ok(())
      }
  
@@ -224,6 +240,9 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
 +    fn a_commit_s_shared_syncs_are_each_copy_s_own() -> Result<(), &'static str> {
 +        const COPIES: usize = 7;
 +        let lens: [usize; COPIES] = std::array::from_fn(|n| (n + 1) * 64 * CHUNK);
++        // SAFETY: a copy of one run of pages, which its first chunk begins.
++        let pages = |copied: &Copied| unsafe { copied.home.chunk_ptr(0) };
++        let pages = |copied: &Copied| NonNull::new(pages(copied)).expect("pages");
 +        let mut sides = Vec::new();
 +        for _ in 0..2 {
 +            let mut side = Vec::new();
@@ -247,15 +266,15 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
 +                        // SAFETY: inside the pages, which no other thread touches here.
 +                        unsafe {
 +                            let at = (round * 5077 + n * 911) % (copied.len - 8);
-+                            copied.home.as_ptr().add(at).write_bytes(round as u8 + 1, 8);
++                            pages(copied).as_ptr().add(at).write_bytes(round as u8 + 1, 8);
 +                        }
 +                    }
 +                    used.take()
 +                })
 +                .collect();
-+            copy_in_part(&uses[0], &part, true);
++            copy_in_part(&uses[0], &part, true).expect("bases");
 +            for u in &uses[1] {
-+                copy_in(std::slice::from_ref(u));
++                copy_in(std::slice::from_ref(u)).expect("bases");
 +            }
 +            for u in &uses[0] {
 +                assert_eq!(part.lookup(&u.copied).is_some(), !u.is_written());
@@ -271,7 +290,10 @@ index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..88654f750b37b8958e0bd99184455ef7
 +            }
 +            for (shared, alone) in sides[0].iter().zip(&sides[1]) {
 +                let len = shared.len;
-+                assert!(bytes(shared.home, len) == bytes(alone.home, len), "pages");
++                assert!(
++                    bytes(pages(shared), len) == bytes(pages(alone), len),
++                    "pages"
++                );
 +                assert!(bytes(shared.copy, len) == bytes(alone.copy, len), "copies");
 +                assert_eq!(shared.base_bytes(), alone.base_bytes());
 +            }

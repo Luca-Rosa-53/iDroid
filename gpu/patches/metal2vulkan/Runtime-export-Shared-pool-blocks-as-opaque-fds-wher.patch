@@ -27,16 +27,15 @@ Signed-off-by: Claude <noreply@anthropic.com>
  crates/metal2vulkan-runtime/src/device.rs     |   5 +-
  crates/metal2vulkan-runtime/src/export.rs     |  50 +++-
  crates/metal2vulkan-runtime/src/hosted.rs     | 250 +++++++++++++++++-
- crates/metal2vulkan-runtime/src/memory.rs     |  60 ++++-
+ crates/metal2vulkan-runtime/src/memory.rs     |  64 +++--
  .../metal2vulkan-runtime/src/tests/hosted.rs  |  87 +++---
- .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
- 6 files changed, 387 insertions(+), 66 deletions(-)
+ 5 files changed, 388 insertions(+), 68 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 6188df1bb80f7126b22b5329ab09f0e3facbbe01..1e63f83ec4c34af2cf3f39b06a4ef9216b0deb6b 100644
+index 4e25fabf983a9287c1514c5804e0d000db364ead..aae91658e8d29e4ccc5d213854ecd3b914685dfd 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1821,8 +1821,9 @@ impl Device {
+@@ -1445,8 +1445,9 @@ impl Device {
  
      /// No Metal counterpart: how `MemoryClass::Shared` pool allocations get a file other processes
      /// map, in words, for a consumer's log: exported by the driver, or, where it exports no
@@ -49,10 +48,10 @@ index 6188df1bb80f7126b22b5329ab09f0e3facbbe01..1e63f83ec4c34af2cf3f39b06a4ef921
          let core = &self.shared.core;
          core.exports.find_shared(core)
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
-index bfc8632c1b87765808c4214a02cb9da7d0c64042..3cd4bb1a8b8f7f34d7f6993e2e6edfd95bdaa0bd 100644
+index adedf3a7ac3b485b133634599769d2656e9b7bc4..fad071d89ec73f7da0e3eca42686ca123d588b3d 100644
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
-@@ -115,6 +115,13 @@ pub(crate) struct Exports {
+@@ -116,6 +116,13 @@ pub(crate) struct Exports {
      /// ([`Exports::find_shared`]), as it takes the GPU's own answer.
      #[cfg(any(target_os = "android", target_os = "linux"))]
      hosting: std::sync::OnceLock<Result<crate::hosted::Hosting, String>>,
@@ -66,7 +65,7 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..3cd4bb1a8b8f7f34d7f6993e2e6edfd9
      /// Whether `VK_EXT_queue_family_foreign` is enabled, which a dma-buf's export needs.
      pub(crate) foreign: bool,
      /// Whether `VK_EXT_image_drm_format_modifier` is enabled, which a dma-buf's surface in place
-@@ -215,6 +222,10 @@ impl Exports {
+@@ -226,6 +233,10 @@ impl Exports {
              shared_dmabuf_enabled: AtomicBool::new(false),
              #[cfg(any(target_os = "android", target_os = "linux"))]
              hosting: std::sync::OnceLock::new(),
@@ -77,7 +76,7 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..3cd4bb1a8b8f7f34d7f6993e2e6edfd9
              foreign: enabled(ash::ext::queue_family_foreign::NAME),
              modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
              #[cfg(unix)]
-@@ -254,18 +265,25 @@ impl Exports {
+@@ -247,18 +258,25 @@ impl Exports {
  
      /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF`.
      pub(crate) fn shared_dmabuf(&self) -> bool {
@@ -106,7 +105,7 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..3cd4bb1a8b8f7f34d7f6993e2e6edfd9
              // As the export's probe asks: a consumer of Shared memory that is not coherent keeps
              // the copies it makes for it.
              match core.shared_coherent() {
-@@ -277,7 +295,20 @@ impl Exports {
+@@ -270,7 +288,20 @@ impl Exports {
                  "no dma-buf export; imported from the host's own memory in memory type {}",
                  hosting.memory_type()
              ),
@@ -128,7 +127,7 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..3cd4bb1a8b8f7f34d7f6993e2e6edfd9
          };
          #[cfg(not(any(target_os = "android", target_os = "linux")))]
          let found = {
-@@ -298,6 +329,15 @@ impl Exports {
+@@ -291,6 +322,15 @@ impl Exports {
          None
      }
  
@@ -144,7 +143,7 @@ index bfc8632c1b87765808c4214a02cb9da7d0c64042..3cd4bb1a8b8f7f34d7f6993e2e6edfd9
      /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds.
      /// Returns `true` when the startup probe passed and exporting is now enabled.
      pub(crate) fn enable_shared_dmabuf(&self) -> bool {
-@@ -318,7 +358,7 @@ impl Exports {
+@@ -311,7 +351,7 @@ impl Exports {
          if let Some(hosting) = self.hosts() {
              return Some(hosting.memory_type());
          }
@@ -457,10 +456,10 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..4daf07d614a47e6a52db08f2a5f93f30
                  (0..words).for_each(|word| at.add(word).write_volatile(mark(round, word)));
              };
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f5c0335b8 100644
+index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec22af00a1e 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -717,7 +717,8 @@ impl Memory {
+@@ -860,7 +860,8 @@ impl Memory {
          self.memory_type
      }
  
@@ -470,7 +469,7 @@ index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f
      pub(crate) fn is_exported_dmabuf(&self) -> bool {
          self.exported_dmabuf
      }
-@@ -1088,6 +1089,9 @@ struct Allocation {
+@@ -1338,6 +1339,9 @@ struct Allocation {
      /// allocation and closed when the allocation is freed.
      #[cfg(unix)]
      dmabuf: Option<Arc<std::os::fd::OwnedFd>>,
@@ -480,7 +479,7 @@ index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f
      /// The memory itself, where it was made outside Vulkan and imported ([`crate::hosted`]):
      /// `mapping` is its own mapping, and it goes once the allocation is freed.
      #[cfg(any(target_os = "android", target_os = "linux"))]
-@@ -2747,7 +2751,7 @@ impl Pool {
+@@ -3086,7 +3090,7 @@ impl Pool {
              .iter()
              .find(|a| a.id == memory.allocation)?;
          let fd = alloc.dmabuf.as_ref().map(Arc::clone)?;
@@ -489,7 +488,7 @@ index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f
      }
  
      /// For the instruction budget's tests: a take of `len` bytes of `class` that lands in the
-@@ -2785,6 +2789,8 @@ impl Pool {
+@@ -3163,6 +3167,8 @@ impl Pool {
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,
@@ -497,8 +496,8 @@ index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f
 +                dmabuf_from: 0,
                  #[cfg(any(target_os = "android", target_os = "linux"))]
                  hosted: None,
-                 device_local: true,
-@@ -4811,15 +4817,18 @@ fn make_allocation(
+                 memory_type: 0,
+@@ -5281,16 +5287,18 @@ fn make_allocation(
          _ => None,
      };
      #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -509,6 +508,7 @@ index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f
 +    let imported = hosted.as_ref().map(|_| crate::hosted::HANDLE);
      #[cfg(not(any(target_os = "android", target_os = "linux")))]
 -    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+-    let imported = handle != vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 +    let imported = None;
 +    // Where the driver exports it as an opaque fd, each allocation is its buffer's alone.
 +    let opaque = imported.is_none() && core.exports.opaque_memory_type().is_some();
@@ -524,26 +524,28 @@ index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f
      let mut info = vk::BufferCreateInfo::default()
          .flags(create)
          .size(len)
-@@ -4840,6 +4849,7 @@ fn make_allocation(
-     let mut flags = vk::MemoryAllocateFlagsInfo::default()
-         .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | allocate);
-     let mut export_flags = payload_flags();
+@@ -5312,6 +5320,7 @@ fn make_allocation(
+     // Capture flags are empty for external allocations.
+     flags.flags |= allocate;
+     let index = export_dmabuf_mt.unwrap_or_else(|| core.store_type(store));
 +    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-     let memory_type_index = export_dmabuf_mt.unwrap_or_else(|| core.memory_type(class));
      let bits = requirements.memory_type_bits;
      #[cfg(any(target_os = "android", target_os = "linux"))]
-@@ -4863,6 +4873,10 @@ fn make_allocation(
-             .allocation_size(requirements.size.max(len))
-             .memory_type_index(memory_type_index)
-             .push_next(&mut export_flags);
-+        let allocate_info = match opaque {
-+            true => allocate_info.push_next(&mut dedicated),
-+            false => allocate_info,
-+        };
-         #[cfg(any(target_os = "android", target_os = "linux"))]
-         let mut import = hosted.as_ref().map(crate::hosted::Hosted::import);
-         #[cfg(any(target_os = "android", target_os = "linux"))]
-@@ -4904,6 +4918,8 @@ fn make_allocation(
+     if let Some(hosted) = &hosted {
+@@ -5337,8 +5346,11 @@ fn make_allocation(
+     if let (Some(hosted), Some(import)) = (&hosted, &mut import) {
+         allocate_info = allocate_info.allocation_size(hosted.size).push_next(import);
+     }
+-    if export_dmabuf && !imported {
++    if export_dmabuf && imported.is_none() {
+         allocate_info = allocate_info.push_next(&mut export_mem);
++        if opaque {
++            allocate_info = allocate_info.push_next(&mut dedicated);
++        }
+     }
+     // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
+     // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
+@@ -5363,6 +5375,8 @@ fn make_allocation(
          mapping: None,
          #[cfg(unix)]
          dmabuf: None,
@@ -551,8 +553,8 @@ index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f
 +        dmabuf_from: 0,
          #[cfg(any(target_os = "android", target_os = "linux"))]
          hosted,
-         device_local: !spilled && core.device_local & (1 << memory_type_index) != 0,
-@@ -5004,11 +5020,25 @@ fn make_allocation(
+         memory_type: index,
+@@ -5468,11 +5482,25 @@ fn make_allocation(
          }
          #[cfg(unix)]
          if export_dmabuf {
@@ -583,24 +585,33 @@ index 15a70765efe28037787130311c2e84e871fab3fb..565626837d6b094f05df35c3f578631f
                  Err(error) => {
                      free_allocation(core, allocation);
                      return Err(error);
-@@ -6026,6 +6056,7 @@ mod dmabuf_fit_tests {
-             len: ALLOCATION_LEN,
+@@ -6325,6 +6353,7 @@ mod dmabuf_fit_tests {
+             unit_len: ALLOCATION_LEN,
              mapping: None,
              dmabuf,
 +            dmabuf_from: 0,
              #[cfg(any(target_os = "android", target_os = "linux"))]
              hosted: None,
              device_local: true,
-@@ -6098,6 +6129,7 @@ mod dmabuf_fit_tests {
-                 len: PRIVATE_ALLOCATION_LEN,
+@@ -6404,6 +6433,7 @@ mod dmabuf_fit_tests {
+                 unit_len: PRIVATE_ALLOCATION_LEN,
                  mapping: None,
                  dmabuf: None,
 +                dmabuf_from: 0,
                  #[cfg(any(target_os = "android", target_os = "linux"))]
                  hosted: None,
                  device_local: true,
+@@ -6562,6 +6592,8 @@ mod dmabuf_fit_tests {
+                 mapping: None,
+                 #[cfg(unix)]
+                 dmabuf: None,
++                #[cfg(unix)]
++                dmabuf_from: 0,
+                 #[cfg(any(target_os = "android", target_os = "linux"))]
+                 hosted: None,
+                 device_local: true,
 diff --git a/crates/metal2vulkan-runtime/src/tests/hosted.rs b/crates/metal2vulkan-runtime/src/tests/hosted.rs
-index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..aa8037796dd2bd7410bd2fc72883fd50554e45d4 100644
+index 5db515953138b9d491206b806f18a399d11a5bc4..53d248e70ef417badc51b123a923c1c8998cf899 100644
 --- a/crates/metal2vulkan-runtime/src/tests/hosted.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/hosted.rs
 @@ -3,6 +3,7 @@
@@ -611,10 +622,10 @@ index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..aa8037796dd2bd7410bd2fc72883fd50
  
  #[cfg(all(target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
  mod on_device {
-@@ -59,44 +60,56 @@ mod on_device {
+@@ -58,44 +59,56 @@ mod on_device {
      #[test]
      fn shared_blocks_of_hosted_memory_are_one_with_their_files() {
-         each_device(Label::HostedBlocks, |name, _, device| {
+         each_device(|name, _, device| {
 -            let report = device.shared_dmabuf_report();
 -            assert!(report.contains("no dma-buf export"), "{report}");
 -            assert_eq!(report, device.shared_dmabuf_report());
@@ -659,7 +670,7 @@ index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..aa8037796dd2bd7410bd2fc72883fd50
 +    /// The same where the driver takes no memory made outside Vulkan and exports its own.
 +    #[test]
 +    fn shared_blocks_of_opaque_fds_are_one_with_their_files() {
-+        each_device(Label::OpaqueBlocks, |name, _, device| {
++        each_device(|name, _, device| {
 +            (device.core().exports.hosts_none).store(true, std::sync::atomic::Ordering::Release);
 +            are_one_with_their_files(name, &device, "exported as opaque fds that map");
          });
@@ -705,15 +716,3 @@ index daa5d7c08bf00a22f26e8f4504ce15b841fa925d..aa8037796dd2bd7410bd2fc72883fd50
 +        }
 +    }
  }
-diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index f9cf79042bcba6603ad3ff35f07aafd4b431e1e9..8776ee0397ab1e6cc0d2cae185a939f4c452423d 100644
---- a/crates/metal2vulkan-runtime/src/tests/labels.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -696,6 +696,7 @@ labels! {
-     HostLimitShared = "host_limit_shared",
-     HostLimitSpill = "host_limit_spill",
-     HostedBlocks = "hosted_blocks",
-+    OpaqueBlocks = "opaque_blocks",
-     HostMake = "host_make",
-     HostShortBuffer = "host_short_buffer",
-     IcbCaches = "icb_caches",

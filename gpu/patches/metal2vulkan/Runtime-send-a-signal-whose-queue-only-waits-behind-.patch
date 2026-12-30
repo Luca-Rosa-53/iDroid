@@ -24,16 +24,15 @@ Upstream-Status: Pending
 Signed-off-by: Claude <noreply@anthropic.com>
 ---
  crates/metal2vulkan-runtime/README.md         |  6 +-
- crates/metal2vulkan-runtime/src/submit.rs     | 32 +++++++++-
+ crates/metal2vulkan-runtime/src/submit.rs     | 35 ++++++++++-
  .../metal2vulkan-runtime/src/tests/command.rs | 61 +++++++++++++++++++
- .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
- 4 files changed, 97 insertions(+), 3 deletions(-)
+ 3 files changed, 98 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 87bda7da2f0eed9528a864a737990e26849c8345..458383cf6ad3802bf4f61f42127626ae08b6e3a9 100644
+index 1cbef8e714f3d537fe0fd9c5883108d9a409b79e..2ec64689e041944b4940cc99ade24759164f8b53 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -5002,7 +5002,11 @@ all stores needed by the resumed rendering. Visibility queries and late stores k
+@@ -5393,7 +5393,11 @@ all stores needed by the resumed rendering. Visibility queries and late stores k
    an event ends its group, which goes at once as it is staged, and so does a presenting command
    buffer's last (see "Presenting"); so a command buffer that signals an event, in any segment, is
    staged only once its queue has room for it, as one held for room behind it is, and a wait for its
@@ -47,22 +46,20 @@ index 87bda7da2f0eed9528a864a737990e26849c8345..458383cf6ad3802bf4f61f42127626ae
    (Linux's amdgpu ends a job past its timeout and resets the ring), so a group is bounded by its
    expected GPU run: a queue's expected run follows its command buffers' own GPU times as each
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index beff058759ebbb829d3ad3285e028b93a807b502..1b4bee3e326591fb9df749f8037677ef8e29602d 100644
+index d23ed17ef116f088d51edec81e50e7af81807e37..850b7fd8b8141585eb954a49b9c79fce5568cabc 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -28,7 +28,8 @@
- //! no more than that many on the estimate of the short ones before them. A segment that
- //! signals an event ends its group, which goes at once, so a command buffer that signals waits
- //! unstaged until its queue has room for it ([`WorkState::waits_for_room`]): a signal staged is
--//! one its waiters take as submitted. One that waits on a semaphore leads a new
-+//! one its waiters take as submitted. It has more room while its queue only waits behind another
-+//! queue's submissions ([`room_behind`]). One that waits on a semaphore leads a new
- //! group, the one held going first. A group is one submission with one signal of the progress
- //! semaphore, or member by member one a member, which the completion thread follows in commit
- //! order; its queue counts it one submission in flight. Uploads the host waits for that go with a
-@@ -168,6 +169,20 @@ pub(crate) fn room(in_flight: &VecDeque<(u64, u64)>, run: u64) -> bool {
-     in_flight.len() < 2 || (in_flight.len() < IN_FLIGHT && behind <= GROUP_RUN)
- }
+@@ -17,6 +17,7 @@
+ //! [`GROUP_RUN`], and at most [`UNSEEN_JOINS`] join while none of the queue's retires. A segment
+ //! that signals an event ends its group, so a command buffer that signals waits unstaged until its
+ //! queue has room for it ([`Awaits::Room`]): a signal staged is one its waiters take as submitted.
++//! It has more room while its queue only waits behind another queue's submissions ([`room_behind`]).
+ //! One that waits on a semaphore leads a new group, the one held going first.
+ //!
+ //! A group is one submission with one signal of the progress semaphore, or, past [`GROUP_RUN`] as
+@@ -191,6 +192,20 @@ pub(crate) const ROOM_LIMIT: Duration = Duration::from_secs(15);
+ /// keeps at most twice that many recorders.
+ pub(crate) const UPLOADS_KEPT: usize = 8;
  
 +/// Whether a queue with the submissions `in_flight` ([`room`]) has room for one more whose expected
 +/// run is `run`, a command buffer that signals an event, as it runs nothing itself: `ahead`, the
@@ -81,28 +78,33 @@ index beff058759ebbb829d3ad3285e028b93a807b502..1b4bee3e326591fb9df749f8037677ef
  /// The calls the uploads not yet submitted record at most: a call past them waits for them to
  /// complete.
  pub(crate) const UPLOAD_ENTRIES: usize = 4096;
-@@ -2695,7 +2710,8 @@ impl WorkState {
-     /// that does not go ([`Fifo::goes`]) nor conflict with it, and that does not take it
-     /// ([`Batch::takes`]) or would go at its signal. With no group held, one that signals an event
-     /// in any segment, which would send its group at once, waits where its queue has no room for
--    /// it. The command buffers behind it wait with it.
-+    /// it. One that signals has room too while its queue only waits behind another's submissions
-+    /// ([`room_behind`]). The command buffers behind it wait with it.
-     fn waits_for_room(&self, fifo: &Fifo) -> bool {
-         let Some(head) = fifo.entries.front() else {
-             return false;
-@@ -2710,6 +2726,9 @@ impl WorkState {
-         let segments = &pending.gpu.segments;
-         let signals = (segments.iter()).any(|segment| !segment.signals.is_empty());
-         let (segment, run) = (&segments[0], fifo.queue.expected_run());
-+        if signals && self.behind_another(fifo, run.unwrap_or(u64::MAX)) {
-+            return false;
-+        }
-         match &fifo.group {
-             Some(group) => {
-                 !group.leans.conflicts(&segment.overs)
-@@ -2723,6 +2742,15 @@ impl WorkState {
+@@ -3054,9 +3069,11 @@ impl WorkState {
+     /// the GPU, its first segment ready and not yet staged, behind a group held that does not go
+     /// ([`Fifo::goes`]) nor conflict with it, and that does not take it ([`Batch::takes`]) or would
+     /// go at its signal. With no group held, one that signals an event in any segment, which would
+-    /// send its group at once, waits where its queue has no room for it. The command buffers behind
+-    /// it wait with it. The queue's expected run, which the completion thread changes at any time,
+-    /// is read here: a head that waited for room may answer [`Awaits::Nothing`] at the next look.
++    /// send its group at once, waits where its queue has no room for it. One that signals has room
++    /// too while its queue only waits behind another's submissions ([`room_behind`]). The command
++    /// buffers behind it wait with it. The queue's expected run, which the completion thread
++    /// changes at any time, is read here: a head that waited for room may answer
++    /// [`Awaits::Nothing`] at the next look.
+     fn awaits(&self, fifo: &Fifo) -> Awaits {
+         let (Some(head), Some(pending)) = (fifo.entries.front(), fifo.head()) else {
+             return Awaits::Commit;
+@@ -3073,6 +3090,9 @@ impl WorkState {
          }
+         let signals = (segments.iter()).any(|segment| !segment.signals.is_empty());
+         let run = expects(&self.changes.captured, fifo, pending);
++        if signals && self.behind_another(fifo, run.unwrap_or(u64::MAX)) {
++            return Awaits::Nothing;
++        }
+         let waits = match &fifo.group {
+             Some(group) => {
+                 !group.leans.conflicts(&segments[0].overs)
+@@ -3122,6 +3142,15 @@ impl WorkState {
+             .unwrap_or(u64::MAX)
      }
  
 +    /// Whether `fifo`, whose head signals an event and is expected to run `run`, has room for it
@@ -118,10 +120,10 @@ index beff058759ebbb829d3ad3285e028b93a807b502..1b4bee3e326591fb9df749f8037677ef
      /// room, every wait of its met: scheduled now, as it would be in a group held, its scheduled
      /// handlers going to `joined`, and counted. One that presents a drawable (scheduled once
 diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
-index 1cbf290dc0544ea5e55f25046696dc1057eb1047..2551a3606e2d16ac9dd1fa1e4de3da4a90c0345c 100644
+index 627bf806f1e4f1566c35e880dbc7d06fdbae1e29..e15630c904f2160a18eee840fc3e6920051f8494 100644
 --- a/crates/metal2vulkan-runtime/src/tests/command.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/command.rs
-@@ -1998,6 +1998,67 @@ pub(crate) mod on_device {
+@@ -2107,6 +2107,67 @@ pub(crate) mod on_device {
          });
      }
  
@@ -132,7 +134,7 @@ index 1cbf290dc0544ea5e55f25046696dc1057eb1047..2551a3606e2d16ac9dd1fa1e4de3da4a
 +    /// held for room as ever, and goes once a completion leaves some.
 +    #[test]
 +    fn every_device_sends_signals_behind_another_queues_work() {
-+        each_device(Label::EventSignalsBehindAnother, |name, _, device| {
++        each_device(|name, _, device| {
 +            let mut arena = Arena::new(&device);
 +            let event = device.new_event().expect("an event");
 +            let buffers = [(); IN_FLIGHT + 3].map(|()| arena.buffer());
@@ -189,15 +191,3 @@ index 1cbf290dc0544ea5e55f25046696dc1057eb1047..2551a3606e2d16ac9dd1fa1e4de3da4a
      /// A listener runs when the GPU reaches its value in the middle of a command buffer, at once
      /// for a value already reached, and for a host value.
      #[test]
-diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 77fce54c633f3e6fa82041d7ec20fc75bf3d02cc..c70ee5d60edb84b9ffeb8a8a0c7b53b874ce6353 100644
---- a/crates/metal2vulkan-runtime/src/tests/labels.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -521,6 +521,7 @@ labels! {
-     EventRace = "event_race",
-     EventSignalDropped = "event_signal_dropped",
-     EventSignalThreeDeep = "event_signal_three_deep",
-+    EventSignalsBehindAnother = "event_signals_behind_another",
-     EventSignalWakes = "event_signal_wakes",
-     EventSignalsCounted = "event_signals_counted",
-     EventValueConfirmedOnce = "event_value_confirmed_once",

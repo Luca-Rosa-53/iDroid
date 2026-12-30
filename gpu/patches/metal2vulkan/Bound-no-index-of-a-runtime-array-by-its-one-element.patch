@@ -23,49 +23,44 @@ Upstream-Status: Pending
 Signed-off-by: Claude <noreply@anthropic.com>
 ---
  crates/metal2vulkan/src/cache/mod.rs         |  2 +-
- crates/metal2vulkan/src/memory/plan.rs       | 21 +++++-
+ crates/metal2vulkan/src/memory/plan.rs       | 18 +++++-
  crates/metal2vulkan/src/memory/plan/tests.rs | 67 ++++++++++++++++++++
  crates/metal2vulkan/src/memory/provenance.rs | 19 ++++++
  crates/metal2vulkan/src/memory/window.rs     |  9 +--
- 5 files changed, 111 insertions(+), 7 deletions(-)
+ 5 files changed, 108 insertions(+), 7 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0043d530c4c9cce444d78f2e888492f77833940a..c8327487e0f1349a4461cc9de66e4389e99da1ef 100644
+index 48af5b504343d61ecbf93584de1183b2d3b9ca38..0fad7ba5c1d59455bc41f7a7992b1f00b1f1c086 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -60,7 +60,7 @@ mod tests;
+@@ -58,7 +58,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2532;
-+pub const SEMANTICS_VERSION: u32 = 2533;
+-pub const SEMANTICS_VERSION: u32 = 2728;
++pub const SEMANTICS_VERSION: u32 = 2729;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
-index f62e7fcb315f250105aad6921630ab69c75f7b1a..c31bb991760e75b84b84e3c4b5446d31a570c606 100644
+index 124799639cf9aeddd1793617ae0478f7401b4412..b15dcaeef25bbb2c4267d1fee39b928fdd438901 100644
 --- a/crates/metal2vulkan/src/memory/plan.rs
 +++ b/crates/metal2vulkan/src/memory/plan.rs
-@@ -46,7 +46,7 @@ use super::provenance::{
-     ALIGN_LOG_CAP,
+@@ -47,7 +47,7 @@ use super::provenance::{
+     RootUse, Shape, ALIGN_LOG_CAP,
  };
  use super::window;
--use crate::air::abi::{AbiInt, ImageblockArg, ImageblockKind, ParamRole};
-+use crate::air::abi::{AbiInt, BufferArg, ImageblockArg, ImageblockKind, ParamRole};
+-use crate::air::abi::{self, AbiInt, ImageblockArg, ImageblockKind, ParamRole};
++use crate::air::abi::{self, AbiInt, BufferArg, ImageblockArg, ImageblockKind, ParamRole};
  use crate::air::ir::{
-     AddrSpace, Const, ConstId, GlobalId, InstId, InstKind, Type, TypeId, TypeLayouts, Value,
-     ValueId, ValueIndex,
-@@ -1049,13 +1049,30 @@ impl Planner<'_> {
-                 },
-                 wide: self.wide_access(&u),
-                 atomic: u.atomic,
--                window: escaped_window(window::window(u.extent, arg.buffer_size, dynamic), &u),
-+                window: escaped_window(
-+                    window::window(u.extent, self.indexed_size(arg, &u), dynamic),
-+                    &u,
-+                ),
-                 guest_base: u.escapes || u.cross_compare,
-             });
+     AddrSpace, CastOp, Const, ConstExpr, ConstId, Global, GlobalId, InstId, InstKind, Type, TypeId,
+     TypeLayouts, Value, ValueId, ValueIndex,
+@@ -1220,11 +1220,25 @@ impl Planner<'_> {
+                 return Err(not_lowered(AccessCause::BufferArray));
+             }
+             grow(&mut slots, 1, m)?;
+-            slots.push(slot(index, None, &u, arg.buffer_size));
++            slots.push(slot(index, None, &u, self.indexed_size(arg, &u)));
          }
          Ok(slots)
      }
@@ -88,10 +83,10 @@ index f62e7fcb315f250105aad6921630ab69c75f7b1a..c31bb991760e75b84b84e3c4b5446d31
      /// loads of whole entries (provenance refuses every other access). A table pointer that
      /// escapes, merges with another root, or is compared across roots has no model (the entries are
 diff --git a/crates/metal2vulkan/src/memory/plan/tests.rs b/crates/metal2vulkan/src/memory/plan/tests.rs
-index 9a0e1357d06ff6b0d4091a3d127803fdc1767e78..c40e6f626fc6f06e547e1410e2b45e14eba1fee8 100644
+index 83ff8623bb5389432cd504dd4d0a023fb5d11605..a4b0ff10923bc8e7211e1ea6856e6e7fe2a1f999 100644
 --- a/crates/metal2vulkan/src/memory/plan/tests.rs
 +++ b/crates/metal2vulkan/src/memory/plan/tests.rs
-@@ -330,6 +330,73 @@ fn a_dynamic_index_is_whole_unless_the_parameter_is_a_sized_reference() {
+@@ -310,6 +310,73 @@ fn a_dynamic_index_is_whole_unless_the_parameter_is_a_sized_reference() {
      }
  }
  
@@ -166,10 +161,10 @@ index 9a0e1357d06ff6b0d4091a3d127803fdc1767e78..c40e6f626fc6f06e547e1410e2b45e14
  /// roots are merged.
  #[test]
 diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
-index 8199a3eb319aba4d1d2e650908a75f45c8469ea3..3780b87a7915667225b935c0dfc7b30f48039cd0 100644
+index ef1b0b55692a0ad3a6fa7d14fe0ee2d98024b92f..5a67bad3d74023cc8aff177da7fd0f9b75f2ba63 100644
 --- a/crates/metal2vulkan/src/memory/provenance.rs
 +++ b/crates/metal2vulkan/src/memory/provenance.rs
-@@ -566,6 +566,10 @@ pub struct RootUse {
+@@ -644,6 +644,10 @@ pub struct RootUse {
      /// Some access reaches this root at an offset that is not one constant: an index the
      /// thread computes (a dynamic multiple of a stride, or an offset not known at all).
      pub indexed: bool,
@@ -180,8 +175,8 @@ index 8199a3eb319aba4d1d2e650908a75f45c8469ea3..3780b87a7915667225b935c0dfc7b30f
  }
  
  impl Default for RootUse {
-@@ -583,10 +587,24 @@ impl Default for RootUse {
-             cross_compare: false,
+@@ -663,10 +667,24 @@ impl Default for RootUse {
+             addressed: false,
              dereferenced: false,
              indexed: false,
 +            indexed_bytes: 0,
@@ -205,7 +200,7 @@ index 8199a3eb319aba4d1d2e650908a75f45c8469ea3..3780b87a7915667225b935c0dfc7b30f
  /// How an instruction touches memory through a pointer operand.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  enum Touch {
-@@ -3136,6 +3154,7 @@ impl Walk<'_, '_> {
+@@ -3431,6 +3449,7 @@ impl Walk<'_, '_> {
              u.extent = u.extent.join(extent);
              u.typed &= typed;
              u.indexed |= !matches!(fact.shape, Shape::Exact(_));

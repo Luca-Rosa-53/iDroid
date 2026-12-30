@@ -18,10 +18,10 @@ Signed-off-by: Claude <noreply@anthropic.com>
  3 files changed, 99 insertions(+), 8 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
-index 89248d2d5c2bd50803c17b5a7b354ef735aa56d9..ecc4099ef692b5e56139ce7c8dac32bc7f3402c1 100644
+index 20bf08d77018bf8a1afa9f7ee6cb1f266d6727cb..85a4144636e7a5f035909aa76f3d3da61dd6b40e 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
-@@ -546,7 +546,8 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
+@@ -567,7 +567,8 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
  }
  
  /// Notes in `names` what `cmd` names (`super::fault`'s docs, "The command buffers in flight"): the
@@ -31,7 +31,7 @@ index 89248d2d5c2bd50803c17b5a7b354ef735aa56d9..ecc4099ef692b5e56139ce7c8dac32bc
  fn note_names(names: &mut EncoderNames, cmd: &ComputeCmd<'_, RtPlatform>) {
      match cmd {
          ComputeCmd::SetBuffers { buffers, .. }
-@@ -561,6 +562,16 @@ fn note_names(names: &mut EncoderNames, cmd: &ComputeCmd<'_, RtPlatform>) {
+@@ -582,6 +583,16 @@ fn note_names(names: &mut EncoderNames, cmd: &ComputeCmd<'_, RtPlatform>) {
              }
          }
          ComputeCmd::UseResources { resources, .. } => note_declared(names, resources),
@@ -49,10 +49,10 @@ index 89248d2d5c2bd50803c17b5a7b354ef735aa56d9..ecc4099ef692b5e56139ce7c8dac32bc
      }
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
-index 60d02dff2bae5cb3359c04f760a63c41a8cae551..a30ababaa573f3a556237acedd89db9bd68932d7 100644
+index 3f1d4a6c4f091c93d4d47662e0efd3f80348fd60..40d394b37993fb9b6fa8de8fa91a6107c7ef944e 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
-@@ -2242,6 +2242,16 @@ pub struct FunctionName {
+@@ -1489,6 +1489,16 @@ pub struct FunctionName {
  }
  
  impl FunctionName {
@@ -70,10 +70,10 @@ index 60d02dff2bae5cb3359c04f760a63c41a8cae551..a30ababaa573f3a556237acedd89db9b
      pub fn of(f: &metal2vulkan::library::Function) -> FunctionName {
          let mut library = [0; 8];
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
-index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5c0f63543 100644
+index b0679157b1c62d42cf31ca81981731e8c89ed09a..cc90aa651c5c8370dff96a9afe8248b1d72d2f13 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
-@@ -123,7 +123,9 @@
+@@ -112,7 +112,9 @@
  //! its commit's time on the wall clock; and its encoders' names ([`EncoderNames`]), in their
  //! order. An encoder's names are its kind; a render encoder's pass's attachments, each by its
  //! texture's name; and, by name, the heaps its `useHeap:` calls declare, the buffers and textures
@@ -84,16 +84,16 @@ index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5
  //! An encoder of a command buffer of the host's own (one its caller named no work for) names its
  //! operands too ([`Operands`]): a blit encoder, the buffers and textures its copies read, and
  //! those its copies, fills and mipmap generations write; a render encoder, the textures its
-@@ -193,7 +195,7 @@ use crate::core::sync::{Condvar, Mutex};
+@@ -186,7 +188,7 @@ use crate::core::sync::{Condvar, Mutex};
  
  use super::RtObj;
- use super::buffer::{KnownBlocks, RtBuffer};
+ use super::buffer::RtBuffer;
 -use super::diag::Point;
 +use super::diag::{FunctionName, Point};
  use super::heap::RtHeap;
  use super::pipeline::RtComputePipeline;
  use super::render_pipeline::RtRenderPipeline;
-@@ -1060,6 +1062,9 @@ pub const KINDS_LISTED: usize = 32;
+@@ -1014,6 +1016,9 @@ pub const KINDS_LISTED: usize = 32;
  /// lists of each of its lists.
  pub const IDS_KEPT: usize = 32;
  
@@ -103,7 +103,7 @@ index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5
  /// How many render passes the oldest command buffer's line lists; the rest are counted.
  pub const PASSES_LISTED: usize = 16;
  
-@@ -1211,6 +1216,11 @@ pub struct EncoderNames {
+@@ -1165,6 +1170,11 @@ pub struct EncoderNames {
      pub declared_textures: Ids,
      /// The buffers its `set*Buffer:` calls bind (`setTessellationFactorBuffer:` among them).
      pub bound_buffers: Ids,
@@ -115,7 +115,7 @@ index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5
      /// What it reads and writes beside those, for an encoder that names its operands, of a
      /// command buffer of the host's own; `None` for any other, which notes none.
      pub operands: Option<Operands>,
-@@ -1226,10 +1236,19 @@ impl EncoderNames {
+@@ -1180,10 +1190,19 @@ impl EncoderNames {
              declared_buffers: Ids::default(),
              declared_textures: Ids::default(),
              bound_buffers: Ids::default(),
@@ -135,7 +135,7 @@ index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5
      /// It, naming its operands from now on where `operands`: an encoder of a command buffer of
      /// the host's own.
      pub fn naming_operands(mut self, operands: bool) -> EncoderNames {
-@@ -1237,13 +1256,23 @@ impl EncoderNames {
+@@ -1191,13 +1210,23 @@ impl EncoderNames {
          self
      }
  
@@ -161,7 +161,7 @@ index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5
          };
          let buffers = (!self.bound_buffers.is_empty())
              .then(|| format!("the buffers {}", self.bound_buffers.text()));
-@@ -1484,13 +1513,14 @@ impl Flight {
+@@ -1438,13 +1467,14 @@ impl Flight {
      /// encoders declare and the buffers they bind.
      fn names(&self) -> String {
          let (mut passes, mut more_passes) = (Vec::new(), 0);
@@ -177,7 +177,7 @@ index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5
              ];
              for (list, of) in lists.iter_mut().zip(of) {
                  list.join(of);
-@@ -1513,11 +1543,18 @@ impl Flight {
+@@ -1467,11 +1497,18 @@ impl Flight {
                  passes.join("; ")
              ),
          };
@@ -198,7 +198,7 @@ index a513f13579f90841141571122cd3da304af560a0..4e10c9784f3c842ccdfbcf280a89b2e5
          )
      }
  }
-@@ -3306,6 +3343,39 @@ mod tests {
+@@ -3256,6 +3293,39 @@ mod tests {
          );
      }
  

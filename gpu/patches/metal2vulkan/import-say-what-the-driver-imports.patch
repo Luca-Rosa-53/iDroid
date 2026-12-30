@@ -16,10 +16,10 @@ Signed-off-by: Claude <noreply@anthropic.com>
  1 file changed, 73 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 67f469b67ccb6c8ed2b5e80882c3d81eca128d00..bbd5e4ce2d07dd6c8c269c1471b8b742c5339269 100644
+index 54b4ac50dd315ef5a32c7f81679cacfe8468494a..31e74b9cec4c0bddafeb953f04fb2bd1e418de01 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
-@@ -804,6 +804,79 @@ pub(crate) fn host_type_for(
+@@ -856,6 +856,79 @@ pub(crate) fn host_type_for(
  }
  
  impl Device {

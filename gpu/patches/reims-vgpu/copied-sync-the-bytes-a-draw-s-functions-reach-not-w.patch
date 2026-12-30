@@ -34,21 +34,21 @@ the driver's refusal, why the first import was made as a copy.
 Upstream-Status: Pending
 Signed-off-by: Claude <noreply@anthropic.com>
 ---
- .../src/rt_platform/buffer.rs                 |  10 +-
- .../src/rt_platform/compute.rs                |  45 +-
- .../src/rt_platform/copied.rs                 |  68 +++-
+ .../src/rt_platform/buffer.rs                 |   6 +-
+ .../src/rt_platform/compute.rs                |  44 +-
+ .../src/rt_platform/copied.rs                 |  72 +++-
  .../src/rt_platform/copied/slots.rs           | 267 ++++++++++++
  .../src/rt_platform/pipeline.rs               |  19 +-
- .../src/rt_platform/render.rs                 | 384 ++++++++++++++----
- .../src/rt_platform/render_pipeline.rs        |  14 +
- 7 files changed, 701 insertions(+), 106 deletions(-)
+ .../src/rt_platform/render.rs                 | 381 ++++++++++++++----
+ .../src/rt_platform/render_pipeline.rs        |  12 +
+ 7 files changed, 697 insertions(+), 104 deletions(-)
  create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/copied/slots.rs
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 5ff96dfd3734622d91208e1154cf782847586814..f387a18cb564b73a6ad5e165e024d09a95f0433f 100644
+index 9d7f8320293f39f1186ad7b9ae86188f5e7963ed..de133834ce12d4221ab562a78db3fae69f6a27d1 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -2975,13 +2975,17 @@ fn refused(
+@@ -3130,13 +3130,17 @@ fn refused(
          refuse();
          return None;
      }
@@ -65,25 +65,13 @@ index 5ff96dfd3734622d91208e1154cf782847586814..f387a18cb564b73a6ad5e165e024d09a
 -        &no.why(),
 +        &why,
          (Kind::Merges, None),
-         |_| refuse(),
+         |uncopied| refused_uncopied(sel, uncopied),
      )
-@@ -3029,8 +3033,10 @@ fn copied(
-             (homes.0.lock()).insert(block.id, Mapped { first, again: None });
-             super::diag::copy_made(block.id);
-             crate::answer::count_kind(IMPORTS_COPIED);
-+            // A warning: each commit pays for the copies, and why the driver took no import of the
-+            // pages is what tells whether it has to.
-             if !COPIED_SAID.swap(true, Ordering::Relaxed) {
--                log::info!(
-+                log::warn!(
-                     target: TARGET,
-                     "{sel}: the pages of a no-copy buffer or heap were imported as a copy ({why}), \
-                      synced at each commit and completion; each such import is counted from here \
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
-index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157bb22efd3 100644
+index 2017a00535f83b71732ff213fd9a3e6880091b58..7aab84143cc9a00be370982f82ec964e56b9c90f 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
-@@ -89,6 +89,7 @@ use crate::core::sync::Mutex;
+@@ -99,6 +99,7 @@ use crate::recorder::recorded;
  use super::blit::{NIL, Stop, report};
  use super::command::{Kept, OpenMark};
  use super::copied::Used;
@@ -91,7 +79,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
  use super::diag::{FunctionName, Use};
  use super::fault::{EncoderKind, EncoderNames, Naming};
  use super::stage::{StageKey, skipped, unfilled_at_dispatch};
-@@ -151,6 +152,11 @@ struct Open {
+@@ -173,6 +174,11 @@ struct Open {
      /// What its commands name, for a lost device's lines (`super::fault`'s docs, "The command
      /// buffers in flight"), which join its command buffer's as it ends or goes.
      naming: Naming,
@@ -103,7 +91,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
  }
  
  impl RtComputeEncoder {
-@@ -170,6 +176,8 @@ impl RtComputeEncoder {
+@@ -192,6 +198,8 @@ impl RtComputeEncoder {
                  pipeline: None,
                  kernel: None,
                  naming: Naming::new(kept.encoded(), names),
@@ -112,7 +100,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
              }),
              mark,
              kept,
-@@ -198,6 +206,8 @@ impl RtComputeEncoder {
+@@ -207,6 +215,8 @@ impl RtComputeEncoder {
              rt: encoder,
              pipeline,
              kernel,
@@ -121,7 +109,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
              ..
          } = open;
          let Some(e) = encoder.as_mut() else {
-@@ -265,14 +275,18 @@ impl RtComputeEncoder {
+@@ -291,14 +301,18 @@ impl RtComputeEncoder {
              ComputeCmd::MemoryBarrierWithResources { .. }
              | ComputeCmd::MemoryBarrierWithScope { .. } => e.memory_barrier(),
              ComputeCmd::SetBufferOffset { offset, index } => {
@@ -142,7 +130,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
              }
              ComputeCmd::SetBuffersAttributeStrides {
                  buffers,
-@@ -283,8 +297,9 @@ impl RtComputeEncoder {
+@@ -309,8 +323,9 @@ impl RtComputeEncoder {
                  let at = slots(range, &[buffers.len(), offsets.len(), strides.len()])?;
                  let binds = buffers.iter().zip(offsets).zip(strides).zip(at);
                  for (((buffer, &offset), &stride), index) in binds {
@@ -154,7 +142,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
                  }
              }
              ComputeCmd::SetBuffers {
-@@ -295,12 +310,14 @@ impl RtComputeEncoder {
+@@ -321,12 +336,14 @@ impl RtComputeEncoder {
                  let at = slots(range, &[buffers.len(), offsets.len()])?;
                  for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
                      e.set_buffer(buffer.map(|b| b.rt()), offset, index)?;
@@ -169,7 +157,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
                      return Ok(());
                  };
                  e.set_compute_pipeline_state(state.rt())?;
-@@ -309,6 +326,8 @@ impl RtComputeEncoder {
+@@ -335,6 +352,8 @@ impl RtComputeEncoder {
                      self.kept.keep(id, || Box::new(state.clone_ref()));
                      *pipeline = Some(id);
                      *kernel = state.kernel().cloned();
@@ -178,23 +166,22 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
                  }
              }
              ComputeCmd::SetSamplerStatesLodClamps {
-@@ -485,10 +504,11 @@ pub(super) fn declared<'r>(
+@@ -515,10 +534,10 @@ pub(super) fn resource<'r>(of: &'r ResourceRef<'_, RtPlatform>) -> rt::Resource<
      }
  }
  
 -/// Notes the copies `cmd` uses in `used` ([`Used`]): those the buffers it sets, the heaps and
 -/// resources it declares and its indirect buffers lie over, each in a use that can write it but
--/// an indirect or condition buffer's and a resource's declared for reading alone. Its textures are
+-/// an indirect buffer's and a resource's declared for reading alone. Its textures are
 -/// noted as they bind ([`Kept::used`]).
 +/// Notes the copies `cmd` uses in `used` ([`Used`]): those the heaps and resources it declares and
-+/// its indirect buffers lie over, each in a use that can write it but an indirect or condition
-+/// buffer's and a resource's declared for reading alone. The buffers it binds are noted as a
-+/// dispatch reaches them ([`CopiedSlots::reach`]), and its textures as they bind
-+/// ([`Kept::used`]).
++/// its indirect buffers lie over, each in a use that can write it but an indirect buffer's and a
++/// resource's declared for reading alone. The buffers it binds are noted as a dispatch reaches
++/// them ([`CopiedSlots::reach`]), and its textures as they bind ([`Kept::used`]).
  fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
      if !super::copied::any() {
          return;
-@@ -514,10 +534,6 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
+@@ -536,10 +555,6 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
              indirect_buffer: buffer,
              ..
          } => used.buffer_read(buffer),
@@ -205,7 +192,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
          ComputeCmd::UseHeaps { heaps } => heaps.iter().flatten().for_each(|h| used.heap(h)),
          ComputeCmd::UseResources { resources, usage } => {
              resources
-@@ -577,6 +593,10 @@ impl RtObj<RtComputeEncoder> {
+@@ -599,6 +614,10 @@ impl RtObj<RtComputeEncoder> {
          if let Some(names) = open.naming.names() {
              note_names(names, &cmd);
          }
@@ -216,7 +203,7 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
          let stopped = self.command(&mut open, cmd).err();
          let functions = match (&stopped, &open.kernel) {
              (Some(Stop::Rt(_) | Stop::Unbuilt(_)), Some(kernel)) if dispatch => {
-@@ -587,6 +607,7 @@ impl RtObj<RtComputeEncoder> {
+@@ -609,6 +628,7 @@ impl RtObj<RtComputeEncoder> {
          if ending && let Some(e) = open.rt.take() {
              e.end_encoding();
              self.mark.end();
@@ -225,10 +212,10 @@ index d82c9551d0ffcd97e8a0a00e75a2d381e078f548..e2f0c9b448aacc3218d99c44246d5157
          }
          drop(open);
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c89ca94556 100644
+index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe0194565769e8a0 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-@@ -30,9 +30,10 @@
+@@ -31,9 +31,10 @@
  //!   buffer), or that it declares with `useResource:` or `useHeap:`, which Metal asks for a
  //!   resource a shader reaches through an address (an argument buffer's). Each object over a copy
  //!   holds it from its make, so a use costs one check; a command buffer that uses no copy syncs
@@ -242,7 +229,7 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
  //!   visibility result buffer, a heap, a texture of shader-write or atomic usage bound to a
  //!   shader's slot (except a YCbCr texture held as its planes, `RtTexture::shader_writes`) and
  //!   a resource declared for writing can write the copy. An index, indirect or tessellation
-@@ -48,8 +49,14 @@
+@@ -49,8 +50,14 @@
  //!   (`CHUNK`, 4 KiB), its rows are noted as one span, padding included, and likewise its images
  //!   where the gap after each is under a chunk, as such a gap cannot hold a whole chunk that no
  //!   row reaches. A buffer bound to
@@ -259,15 +246,15 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
  //!   stencil format with no option, which names neither aspect's bytes, and a buffer declared
  //!   with `useResource:` note every byte of the buffer. A texture over a buffer (bound, declared,
  //!   an attachment, a blit's or a synchronize's), or a view of one, notes the bytes of the buffer
-@@ -282,6 +289,7 @@ use super::buffer::RtBuffer;
- use super::heap::RtHeap;
+@@ -292,6 +299,7 @@ use super::heap::RtHeap;
+ use super::tiled::Tiled;
  
  mod pool;
 +pub(super) mod slots;
  
  /// The code whose count is the bytes the CPU changed in copied pages whose GPU writes reach them
  /// that commits wrote into their copies ([`copy_in`]).
-@@ -425,11 +433,19 @@ pub const DECLARING_COMMITS_CODE: &str = "rt-copied-escaped-declaring-commits";
+@@ -397,10 +405,19 @@ pub const DECLARING_COMMITS_CODE: &str = "rt-copied-escaped-declaring-commits";
  /// "Shared among threads"; no degradation).
  pub const SHARED_COMMITS_CODE: &str = "rt-copied-shared-commits";
  
@@ -281,15 +268,14 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
 +
  /// The counters of the codes the commits and the completions count at each sync, with no lock
  /// (`crate::answer::Counter`): [`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`],
- /// [`WHY_COMMITS_CODES`], [`WHY_BYTES_CODES`], [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`],
--/// [`SYNC_NS_CODE`], [`MERGE_NS_CODE`], [`DECLARATIONS_CODE`], [`DECLARING_COMMITS_CODE`] and
--/// [`SHARED_COMMITS_CODE`].
-+/// [`SYNC_NS_CODE`], [`MERGE_NS_CODE`], [`DECLARATIONS_CODE`], [`DECLARING_COMMITS_CODE`],
-+/// [`SHARED_COMMITS_CODE`], [`WHOLE_REACH_BYTES_CODE`] and [`WRITTEN_REACH_BYTES_CODE`].
+ /// [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`], [`SYNC_NS_CODE`], [`MERGE_NS_CODE`],
+-/// [`DECLARATIONS_CODE`], [`DECLARING_COMMITS_CODE`] and [`SHARED_COMMITS_CODE`].
++/// [`DECLARATIONS_CODE`], [`DECLARING_COMMITS_CODE`], [`SHARED_COMMITS_CODE`],
++/// [`WHOLE_REACH_BYTES_CODE`] and [`WRITTEN_REACH_BYTES_CODE`].
  static COMMITS: [Counter; KINDS] = Counter::each(COMMITS_CODES);
  static BYTES: [Counter; KINDS] = Counter::each(BYTES_CODES);
  static NS: [Counter; KINDS] = Counter::each(NS_CODES);
-@@ -442,6 +458,8 @@ static MERGE_NS: Counter = Counter::new(MERGE_NS_CODE);
+@@ -411,6 +428,8 @@ static MERGE_NS: Counter = Counter::new(MERGE_NS_CODE);
  static DECLARATIONS: Counter = Counter::new(DECLARATIONS_CODE);
  static DECLARING_COMMITS: Counter = Counter::new(DECLARING_COMMITS_CODE);
  static SHARED_COMMITS: Counter = Counter::new(SHARED_COMMITS_CODE);
@@ -298,7 +284,7 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
  
  /// The fewest bytes a commit's uses reach for several threads to share its syncs (the module's
  /// docs, "Shared among threads"): under them the compare takes one thread about as long as the
-@@ -957,7 +975,7 @@ impl CopyUse {
+@@ -1091,7 +1110,7 @@ impl CopyUse {
  
  /// The most disjoint runs of chunks a command buffer keeps for each of a copy's reads
  /// and writes ([`Ranges`]). One more on either side takes the whole copy on that side.
@@ -307,7 +293,7 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
  
  /// The chunks a command buffer can read or write. A read must never bridge a gap in the writes.
  #[derive(Clone, Debug, PartialEq, Eq)]
-@@ -1340,6 +1358,13 @@ impl Used {
+@@ -1474,6 +1493,13 @@ impl Used {
          self.buffer_ranges(buffer, false, std::iter::once(0..buffer.byte_length()));
      }
  
@@ -321,7 +307,7 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
      /// The command buffer's work uses `texture`, writing where `writes`: the bytes of its copy it
      /// lies over, where it lies over a buffer that lives ([`texture_span`]), from the buffer's
      /// offset in the copy's block; every byte of the copy where it lies over no buffer (a heap's
-@@ -1584,6 +1609,7 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+@@ -1779,6 +1805,7 @@ fn sync_in_part(
      let began = clock.now_mono();
      let mut tally = Tally::default();
      let mut uses = Vec::with_capacity(copies.len());
@@ -329,7 +315,7 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
      for u in copies {
          if matches!(u.copied.kind, Kind::Unchanging { .. }) {
              tally.kinds[kind_at(u.copied.kind)].0 = true;
-@@ -1593,8 +1619,17 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+@@ -1788,8 +1815,17 @@ fn sync_in_part(
          if u.reads.is_empty() && u.writes.is_empty() {
              continue;
          }
@@ -348,7 +334,19 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
      let reached = uses
          .iter()
          .fold(0_usize, |all, (bytes, _)| all.saturating_add(*bytes));
-@@ -4272,10 +4307,11 @@ mod tests {
+@@ -3746,7 +3782,10 @@ mod tests {
+                         // SAFETY: inside the pages, which no other thread touches here.
+                         unsafe {
+                             let at = (round * 5077 + n * 911) % (copied.len - 8);
+-                            pages(copied).as_ptr().add(at).write_bytes(round as u8 + 1, 8);
++                            pages(copied)
++                                .as_ptr()
++                                .add(at)
++                                .write_bytes(round as u8 + 1, 8);
+                         }
+                     }
+                     used.take()
+@@ -4799,10 +4838,11 @@ mod tests {
  
      #[test]
      fn part_synced_overflow_never_marks_gap_chunks_as_synced() -> Result<(), &'static str> {
@@ -362,7 +360,7 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
          let len = TOTAL_CHUNKS * CHUNK;
          let mut pages = chunks(TOTAL_CHUNKS);
          let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
-@@ -4283,18 +4319,18 @@ mod tests {
+@@ -4810,18 +4850,18 @@ mod tests {
          let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
          let synced = PartSynced::default();
  
@@ -375,7 +373,7 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
              start..start + CHUNK.to_u64()
          });
          used.add_ranges(&copied, false, 0, part1);
-         copy_in_part(&used.take(), &synced, true);
+         copy_in_part(&used.take(), &synced, true).expect("bases");
  
 -        // Part 2 reads 40 more disjoint even chunks: 80, 82, ..., 158.
 +        // Part 2 reads as many more.
@@ -385,7 +383,7 @@ index 88654f750b37b8958e0bd99184455ef716217c27..a035602bb70d4c871efe2bd66208f3c8
              let start = (2 * i * CHUNK).to_u64();
              start..start + CHUNK.to_u64()
          });
-@@ -4310,7 +4346,7 @@ mod tests {
+@@ -4837,7 +4877,7 @@ mod tests {
          // Write into untouched odd gap chunks (both inside and beyond the retained prefix)
          // and verify Part 3 synchronizes them into `copied.copy`.
          let early_gap = CHUNK;
@@ -668,10 +666,10 @@ index 0000000000000000000000000000000000000000..4d1dac5d5f19b0cefe40ab6a8b2ae347
 +    }
 +}
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
-index 5c23dae454eb5e9ac5d29d70c6f1c2d9ceeabcd4..aee3a9605052ebac2d46f1db4f81e3458258fea3 100644
+index dcf2efebc571b8ecffc87cf06045162cc9d02a75..10713d0a691abf7c0400acdbbc542ac71f2486d6 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
-@@ -62,8 +62,8 @@
+@@ -63,8 +63,8 @@
  //!   as a dispatch rt refuses where that make fails too.
  
  use std::collections::{BTreeMap, HashMap};
@@ -681,18 +679,18 @@ index 5c23dae454eb5e9ac5d29d70c6f1c2d9ceeabcd4..aee3a9605052ebac2d46f1db4f81e345
  
  use metal2vulkan::Budget;
  use metal2vulkan::metal::{AttributeFormat, IndexType, StepFunction};
-@@ -85,6 +85,7 @@ use crate::core::sync::Mutex;
- use crate::core::trace;
+@@ -86,6 +86,7 @@ use crate::core::trace;
+ use crate::recorder::recorded;
  
  use super::buffer::KnownBlocks;
 +use super::copied::slots::{Reaches, StageReaches};
  use super::device::RtDevice;
  use super::diag::FunctionName;
  use super::function_table::{RtFunctionHandle, RtFunctionTable};
-@@ -240,9 +241,24 @@ pub struct RtComputePipeline {
-     kernel: Option<FunctionName>,
-     /// The blocks its device knows, among them those the host takes for its function tables.
-     known: KnownBlocks,
+@@ -241,9 +242,24 @@ pub struct RtComputePipeline {
+     /// rt's precision notes of it counted so far: the make's, and those of each variant a make
+     /// ahead lowered since (`super::precision`).
+     noted: Mutex<Vec<rt::PrecisionNote>>,
 +    /// What its kernel reaches through its buffer slots, from the first encoder that asks
 +    /// ([`RtComputePipeline::buffer_reaches`]).
 +    reaches: OnceLock<StageReaches<1>>,
@@ -714,35 +712,35 @@ index 5c23dae454eb5e9ac5d29d70c6f1c2d9ceeabcd4..aee3a9605052ebac2d46f1db4f81e345
      /// rt's state.
      pub fn rt(&self) -> &rt::ComputePipelineState {
          &self.rt
-@@ -435,6 +451,7 @@ fn make(
-         fills: Arc::clone(device.stage_fills()),
+@@ -443,6 +459,7 @@ fn make(
          kernel,
          known: device.known_blocks().clone(),
+         noted: Mutex::new(notes),
 +        reaches: OnceLock::new(),
      }))
  }
  
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd5476309795f14c 100644
+index 22caaf3537a899fb2009c5b1fdb35f74d2dbf7c2..f903a89300ad820563a2ef5783ed67556ee14e48 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-@@ -153,7 +153,6 @@ use metal2vulkan::metal::{
+@@ -174,7 +174,6 @@ use metal2vulkan::metal::{
  };
  use metal2vulkan_runtime as rt;
  
 -use crate::core::num::{ToUsize as _, bit32};
+ use crate::core::platform::command::{PassMoved, PassWhole};
  use crate::core::platform::render::{
-     Instances, RenderCmd, RenderEncoder, RunCmd, VertexDraw, Vertices, encode_each,
- };
-@@ -166,6 +165,7 @@ use super::blit::{Stop, report};
+     Draw, Instances, RenderCmd, RenderEncoder, RenderStage, RunCmd, VertexDraw, Vertices,
+@@ -189,6 +188,7 @@ use super::blit::{Stop, report};
  use super::command::{Kept, OpenMark};
- use super::compute::{declared, resource_usage, size, slots, small};
+ use super::compute::{declared, resource, resource_usage, size, slots, small};
  use super::copied::Used;
 +use super::copied::slots::{CopiedSlots, StageReaches};
- use super::diag::{self, Bound, Point, Target, Use};
+ use super::diag::{Point, Target, Use};
  use super::fault::{EncoderKind, EncoderNames, Naming};
  use super::render_pipeline::{Formats, Raster, RtRenderPipeline, StageMasks};
-@@ -220,60 +220,37 @@ struct CopiedBuffers {
+@@ -242,60 +242,37 @@ struct CopiedBuffers {
      mesh: CopiedSlots,
      /// The last pipeline's writable slots, including when it preceded the first bind.
      writable: StageMasks,
@@ -824,47 +822,64 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +    count.saturating_mul(if index_type == 0 { 2 } else { 4 })
  }
  
- /// What an encoder set that the boot diagnostics read of a refused draw: the textures bound, the
-@@ -342,7 +319,7 @@ impl RtRenderEncoder {
+ /// The names of an encoder of a pass of `targets`, its operands among them where `operands`.
+@@ -428,7 +405,7 @@ impl RtRenderEncoder {
          encoder.set_render_pipeline_state(state.rt())?;
          let id = state.id();
-         if *pipeline != Some(id) {
+         if pipeline.as_ref().is_none_or(|set| set.id() != id) {
 -            copied_buffers.writable = state.writable_buffers();
 +            copied_buffers.pipeline(state);
-             self.kept.keep(id, || Box::new(state.clone_ref()));
-             *pipeline = Some(id);
-             seen.state = Some(state.clone_ref());
-@@ -846,6 +823,7 @@ impl RtRenderEncoder {
+             kept.keep(id, || Box::new(state.clone_ref()));
+             *pipeline = Some(state.clone_ref());
+         }
+@@ -809,6 +786,7 @@ impl RtRenderEncoder {
                  let Some(state) = pipeline_state else {
                      *pipeline = None;
                      copied_buffers.writable = StageMasks::default();
 +                    copied_buffers.reaches = None;
-                     seen.state = None;
                      return Ok(());
                  };
-@@ -881,7 +859,7 @@ impl RtRenderEncoder {
+                 Self::set_pipeline(e, pipeline, copied_buffers, kept, state)?;
+@@ -841,7 +819,9 @@ impl RtRenderEncoder {
+             } => {
+                 let index = small(index)?;
                  e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
-                 copied_buffers
-                     .vertex
--                    .bind(index, buffer, self.kept.copies());
-+                    .bind(index, buffer, offset, self.kept.copies());
+-                copied_buffers.vertex.bind(index, buffer, kept.copies());
++                copied_buffers
++                    .vertex
++                    .bind(index, buffer, offset, kept.copies());
              }
              RenderCmd::SetFragmentBuffer {
                  buffer,
-@@ -892,18 +870,26 @@ impl RtRenderEncoder {
+@@ -850,7 +830,9 @@ impl RtRenderEncoder {
+             } => {
+                 let index = small(index)?;
                  e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
-                 copied_buffers
-                     .fragment
--                    .bind(index, buffer, self.kept.copies());
-+                    .bind(index, buffer, offset, self.kept.copies());
+-                copied_buffers.fragment.bind(index, buffer, kept.copies());
++                copied_buffers
++                    .fragment
++                    .bind(index, buffer, offset, kept.copies());
              }
-             RenderCmd::SetVertexBufferOffset { offset, index } => {
--                e.set_vertex_buffer_offset(offset, small(index)?)?;
-+                let index = small(index)?;
-+                e.set_vertex_buffer_offset(offset, index)?;
-+                copied_buffers.vertex.offset(index, offset);
-             }
-             RenderCmd::SetVertexBufferOffsetAttributeStride {
+             RenderCmd::SetBufferOffset {
+                 stage,
+@@ -859,8 +841,14 @@ impl RtRenderEncoder {
+             } => {
+                 let index = small(index)?;
+                 match stage {
+-                    RenderStage::Vertex => e.set_vertex_buffer_offset(offset, index)?,
+-                    RenderStage::Fragment => e.set_fragment_buffer_offset(offset, index)?,
++                    RenderStage::Vertex => {
++                        e.set_vertex_buffer_offset(offset, index)?;
++                        copied_buffers.vertex.offset(index, offset);
++                    }
++                    RenderStage::Fragment => {
++                        e.set_fragment_buffer_offset(offset, index)?;
++                        copied_buffers.fragment.offset(index, offset);
++                    }
+                     RenderStage::Object => e.set_object_buffer_offset(offset, index)?,
+                     RenderStage::Mesh => e.set_mesh_buffer_offset(offset, index)?,
+                     RenderStage::Tile => {}
+@@ -870,7 +858,11 @@ impl RtRenderEncoder {
                  offset,
                  stride,
                  index,
@@ -874,95 +889,58 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +                e.set_vertex_buffer_offset_with_attribute_stride(offset, stride, index)?;
 +                copied_buffers.vertex.offset(index, offset);
 +            }
-             RenderCmd::SetFragmentBufferOffset { offset, index } => {
--                e.set_fragment_buffer_offset(offset, small(index)?)?;
-+                let index = small(index)?;
-+                e.set_fragment_buffer_offset(offset, index)?;
-+                copied_buffers.fragment.offset(index, offset);
-             }
-             RenderCmd::SetVertexBuffers {
+             RenderCmd::SetBuffers {
+                 stage,
                  buffers,
-@@ -915,7 +901,7 @@ impl RtRenderEncoder {
-                     e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
-                     copied_buffers
-                         .vertex
--                        .bind(index, *buffer, self.kept.copies());
-+                        .bind(index, *buffer, offset, self.kept.copies());
+@@ -880,26 +872,29 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     let bound = buffer.map(|b| b.rt());
+-                    let copied = match stage {
++                    match stage {
+                         RenderStage::Vertex => {
+                             e.set_vertex_buffer(bound, offset, index)?;
+-                            &mut copied_buffers.vertex
++                            copied_buffers
++                                .vertex
++                                .bind(index, *buffer, offset, kept.copies());
+                         }
+                         RenderStage::Fragment => {
+                             e.set_fragment_buffer(bound, offset, index)?;
+-                            &mut copied_buffers.fragment
++                            copied_buffers
++                                .fragment
++                                .bind(index, *buffer, offset, kept.copies());
+                         }
+                         RenderStage::Object => {
+                             e.set_object_buffer(bound, offset, index)?;
+-                            &mut copied_buffers.object
++                            (copied_buffers.object).bind_whole(index, *buffer, kept.copies());
+                         }
+                         RenderStage::Mesh => {
+                             e.set_mesh_buffer(bound, offset, index)?;
+-                            &mut copied_buffers.mesh
++                            (copied_buffers.mesh).bind_whole(index, *buffer, kept.copies());
+                         }
+                         RenderStage::Tile => break,
+-                    };
+-                    copied.bind(index, *buffer, kept.copies());
++                    }
                  }
              }
              RenderCmd::SetVertexBuffersAttributeStrides {
-@@ -935,7 +921,7 @@ impl RtRenderEncoder {
+@@ -917,7 +912,9 @@ impl RtRenderEncoder {
+                         stride,
+                         index,
                      )?;
-                     copied_buffers
-                         .vertex
--                        .bind(index, *buffer, self.kept.copies());
-+                        .bind(index, *buffer, offset, self.kept.copies());
-                 }
-             }
-             RenderCmd::SetFragmentBuffers {
-@@ -948,7 +934,7 @@ impl RtRenderEncoder {
-                     e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
-                     copied_buffers
-                         .fragment
--                        .bind(index, *buffer, self.kept.copies());
-+                        .bind(index, *buffer, offset, self.kept.copies());
+-                    copied_buffers.vertex.bind(index, *buffer, kept.copies());
++                    copied_buffers
++                        .vertex
++                        .bind(index, *buffer, offset, kept.copies());
                  }
              }
              RenderCmd::SetFragmentTexture { texture, index } => {
-@@ -1018,7 +1004,7 @@ impl RtRenderEncoder {
-                 let at = slots(range, &[buffers.len(), offsets.len()])?;
-                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
-                     e.set_object_buffer(buffer.map(|b| b.rt()), offset, index)?;
--                    (copied_buffers.object).bind(index, *buffer, self.kept.copies());
-+                    (copied_buffers.object).bind_whole(index, *buffer, self.kept.copies());
-                 }
-             }
-             RenderCmd::SetObjectBufferOffset { offset, index } => {
-@@ -1061,7 +1047,7 @@ impl RtRenderEncoder {
-                 let at = slots(range, &[buffers.len(), offsets.len()])?;
-                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
-                     e.set_mesh_buffer(buffer.map(|b| b.rt()), offset, index)?;
--                    (copied_buffers.mesh).bind(index, *buffer, self.kept.copies());
-+                    (copied_buffers.mesh).bind_whole(index, *buffer, self.kept.copies());
-                 }
-             }
-             RenderCmd::SetMeshBufferOffset { offset, index } => {
-@@ -1427,18 +1413,30 @@ fn note_copies(buffers: &mut CopiedBuffers, used: &Used, cmd: &RenderCmd<'_, RtP
-             buffer.iter().for_each(|b| used.buffer_read(b));
-         }
-         RenderCmd::DrawIndexedPrimitives {
--            index_buffer: buffer,
-+            index_count,
-+            index_type,
-+            index_buffer,
-+            index_buffer_offset,
-             ..
-         }
-         | RenderCmd::DrawIndexedPrimitivesInstances {
--            index_buffer: buffer,
-+            index_count,
-+            index_type,
-+            index_buffer,
-+            index_buffer_offset,
-             ..
-         }
-         | RenderCmd::DrawIndexedPrimitivesBase {
--            index_buffer: buffer,
-+            index_count,
-+            index_type,
-+            index_buffer,
-+            index_buffer_offset,
-             ..
-+        } => {
-+            let bytes = index_bytes(*index_count, *index_type);
-+            used.buffer_read_at(index_buffer, *index_buffer_offset, bytes);
-         }
--        | RenderCmd::DrawPrimitivesIndirect {
-+        RenderCmd::DrawPrimitivesIndirect {
-             indirect_buffer: buffer,
-             ..
-         }
-@@ -1574,7 +1572,7 @@ impl RtObj<RtRenderEncoder> {
+@@ -1463,7 +1460,7 @@ impl RtObj<RtRenderEncoder> {
                              .set_vertex_buffer(last_rt, offset, index)
                              .map_err(Stop::from)?;
                          if has_copies {
@@ -971,7 +949,7 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
                          }
                          Ok(())
                      });
-@@ -1613,13 +1611,14 @@ impl RtObj<RtRenderEncoder> {
+@@ -1502,13 +1499,14 @@ impl RtObj<RtRenderEncoder> {
                      small(index).and_then(|index| {
                          encoder.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
                          if has_copies {
@@ -987,7 +965,7 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
                      Ok(())
                  }),
                  RunCmd::FragmentBuffer {
-@@ -1633,13 +1632,14 @@ impl RtObj<RtRenderEncoder> {
+@@ -1522,13 +1520,14 @@ impl RtObj<RtRenderEncoder> {
                      small(index).and_then(|index| {
                          encoder.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
                          if has_copies {
@@ -1003,33 +981,33 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
                      Ok(())
                  }),
                  RunCmd::FragmentTexture { texture, index } => {
-@@ -1686,8 +1686,14 @@ impl RtObj<RtRenderEncoder> {
+@@ -1576,8 +1575,14 @@ impl RtObj<RtRenderEncoder> {
  
  /// The index buffer a draw of `vertices` reads, noted among the copies its command buffer `used`.
- fn index_read(vertices: Vertices<'_, RtPlatform>, used: &Used) {
--    if let Vertices::Indexed { buffer, .. } = vertices {
+ fn index_read(vertices: &Vertices<'_, RtPlatform>, used: &Used) {
+-    if let Vertices::Indexed { buffer, .. } = *vertices {
 -        used.buffer_read(buffer);
 +    if let Vertices::Indexed {
 +        count,
 +        index_type,
 +        buffer,
 +        offset,
-+    } = vertices
++    } = *vertices
 +    {
 +        used.buffer_read_at(buffer, offset, index_bytes(count, index_type));
      }
  }
  
-@@ -1799,7 +1805,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
- #[cfg(test)]
+@@ -1690,7 +1695,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
  mod tests {
      use super::*;
+     use crate::answer::counted;
 -    use crate::core::num::ToU64 as _;
 +    use crate::core::num::{ToU64 as _, ToUsize as _};
      use crate::core::platform::Platform as _;
      use crate::core::platform::blit::ResourceRef;
      use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
-@@ -2965,7 +2971,8 @@ mod tests {
+@@ -3387,7 +3392,8 @@ mod tests {
  
      /// One copied block holds vertex data and a fragment result. Rebind the fragment slot
      /// from the first buffer to the second, then change pipelines without rebinding. Only
@@ -1039,7 +1017,7 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
      #[test]
      fn only_a_draw_s_writable_slots_merge_back_on_vulkan() -> Result<(), &'static str> {
          use super::super::copied::{self, BYTES_CODES, CHUNK};
-@@ -3077,19 +3084,246 @@ mod tests {
+@@ -3488,19 +3494,246 @@ mod tests {
              )
          };
          assert_eq!(
@@ -1079,7 +1057,6 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +        let platform = RtPlatform::new();
 +        let device = platform.system_default_device().ok_or("no Vulkan device")?;
 +        let queue = device.new_command_queue().ok_or("no command queue")?;
-+        let on = OnFault::Return;
 +        let mut pages = vec![0u8; CHUNKS * CHUNK];
 +        let len = pages.len().to_u64();
 +        let home = NonNull::new(pages.as_mut_ptr()).expect("nonempty pages");
@@ -1098,7 +1075,7 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +            .new_buffer(block.id, 0, len, None)
 +            .expect("buffer in the copy");
 +        let copy = copied::of(block.id).expect("a copy");
-+        let ring = super::super::buffer::buffer_of(&device, rt, 0, (false, Some(copy), None), None);
++        let ring = super::super::buffer::buffer_of(&device, rt, 0, Some(copy), None);
 +        let at = |chunk: usize, byte: usize| (chunk * CHUNK + byte).to_u64();
 +        let write = |offset: u64, bytes: &[u8]| {
 +            assert!(offset + bytes.len().to_u64() <= len);
@@ -1114,7 +1091,7 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +                function(&device, fragment, of),
 +            );
 +            let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
-+            desc.colors = vec![(
++            desc.fields.colors = vec![(
 +                0,
 +                ColorAttachmentDesc {
 +                    pixel_format: 70,
@@ -1139,11 +1116,7 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +            offset,
 +            index: 0,
 +        };
-+        let draw = || RenderCmd::DrawPrimitives {
-+            primitive_type: TRIANGLE,
-+            vertex_start: 0,
-+            vertex_count: 3,
-+        };
++        let draw = || RenderCmd::primitives(TRIANGLE, 0, 3);
 +        let green = [0, 255, 0, 255];
 +        // Draws `cmds` over a new target after the CPU wrote the green they read, and the chunks
 +        // the commit compared.
@@ -1154,24 +1127,24 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +                usage: 5,
 +                ..TextureDesc::default()
 +            });
-+            let target = device.new_texture(on, &desc);
-+            let target = target.expect("no raise").expect("a target");
-+            let made = queue.command_buffer(on).expect("no raise");
++            let target = device.new_texture(&desc);
++            let target = target.expect("a target");
++            let made = queue.command_buffer();
 +            let made = made.expect("a command buffer");
-+            let encoder = made.render_encoder(on, &pass(&target, 2));
-+            let encoder = encoder.expect("no raise").expect("an encoder");
++            let encoder = made.render_encoder(&pass(&target, 2));
++            let encoder = encoder.expect("an encoder");
 +            for cmd in cmds {
-+                assert_eq!(encoder.encode(on, cmd), Ok(Encoded::RECORDED));
++                assert_eq!(encoder.encode(cmd), Encoded::RECORDED);
 +            }
 +            if !batch.is_empty() {
-+                let taken = encoder.at_once(on, batch);
-+                assert_eq!(taken, Some(Ok(Encoded::RECORDED)), "a run");
++                let taken = encoder.at_once(batch);
++                assert_eq!(taken, Some(Encoded::RECORDED), "a run");
 +            }
-+            let end = encoder.encode(on, RenderCmd::EndEncoding);
-+            assert_eq!(end, Ok(Encoded::RECORDED));
++            let end = encoder.encode(RenderCmd::EndEncoding);
++            assert_eq!(end, Encoded::RECORDED);
 +            let before = counted(BYTES_CODES[0]);
-+            assert_eq!(made.commit(on), Ok(()));
-+            assert_eq!(made.wait_until_completed(on), Ok(()));
++            made.commit().expect("a commit");
++            made.wait_until_completed();
 +            assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
 +            let mut pixel = [0; 4];
 +            target.read_pixels(&mut pixel, 4);
@@ -1203,7 +1176,8 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +            vertex(at(5, 0)),
 +            fragment(at(11, 0)),
 +            draw(),
-+            RenderCmd::SetFragmentBufferOffset {
++            RenderCmd::SetBufferOffset {
++                stage: RenderStage::Fragment,
 +                offset: at(11, 1024),
 +                index: 0,
 +            },
@@ -1231,11 +1205,11 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +                offset: at(8, 64),
 +                index: 0,
 +            },
-+            RunCmd::Draw {
++            RunCmd::Draw(Draw {
 +                primitive_type: TRIANGLE,
 +                vertices: Vertices::Run { start: 0, count: 3 },
 +                instances: Instances::One,
-+            },
++            }),
 +        ];
 +        assert_eq!(drawn(vec![set(&small)], &batch), 2);
 +
@@ -1253,13 +1227,16 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +        assert_eq!(drawn(cmds, &[]), 2);
 +        write(at(from, 0), &vertices(&[green]));
 +        write(at(1, 128), &[0, 0, 1, 0, 2, 0]);
-+        let indexed = RenderCmd::DrawIndexedPrimitives {
++        let indexed = RenderCmd::Draw(Draw {
 +            primitive_type: TRIANGLE,
-+            index_count: 3,
-+            index_type: 0,
-+            index_buffer: &ring,
-+            index_buffer_offset: at(1, 128),
-+        };
++            vertices: Vertices::Indexed {
++                count: 3,
++                index_type: 0,
++                buffer: &ring,
++                offset: at(1, 128),
++            },
++            instances: Instances::One,
++        });
 +        let cmds = vec![
 +            set(&fetched),
 +            vertex(at(from, 0)),
@@ -1282,7 +1259,8 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
 +            vertex(at(3, 256)),
 +            fragment(at(9, 512)),
 +            draw(),
-+            RenderCmd::SetVertexBufferOffset {
++            RenderCmd::SetBufferOffset {
++                stage: RenderStage::Vertex,
 +                offset: at(from, 0),
 +                index: 0,
 +            },
@@ -1294,37 +1272,28 @@ index 2789a74538b753737f20fe80f84e81193557f9e8..576b7c47ae327491179bc0afcd547630
      }
  
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-index caab381f7f80fd11476d9771b85cb6b9a99ed71c..208bf1dd79ad0d510c4d8fb04a4958f09c4f845e 100644
+index 2cc58f085b8810810f966f3992346d7043f779ce..5fd36df8b08dc789f17ed10df0d49c8920bfa84d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
-@@ -50,6 +50,8 @@
- //!   interface of each, `texture_accesses`). A state writes no slot of a stage it has no function
- //!   of, and none has a tile function.
- 
-+use std::sync::{Arc, OnceLock};
-+
- use metal2vulkan::metal::{
-     BlendFactor, BlendOperation, ColorWriteMask, PixelFormat, PrimitiveTopologyClass,
-     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction,
-@@ -70,6 +72,7 @@ use crate::core::platform::values::{
- use crate::core::raise::RaiseResult;
+@@ -71,6 +71,7 @@ use crate::core::platform::values::{
+ };
  use crate::core::trace;
  
 +use super::copied::slots::{Reaches, StageReaches};
  use super::device::RtDevice;
  use super::pipeline::{
-     IMAGEBLOCK_MEMORY_LENGTH, Lease, Taking, dimensions, linked_functions, next_identifier,
-@@ -125,6 +128,9 @@ pub struct RtRenderPipeline {
+     Lease, Taking, linked_functions, next_identifier, specialized, writes, written_slots,
+@@ -122,6 +123,9 @@ pub struct RtRenderPipeline {
      /// kind of rt's refusals of a draw of it names (`super::render`): the names alone, which keep
      /// none of a library the guest released.
      functions: Named,
 +    /// What its vertex and fragment functions reach through their buffer slots, from the first
 +    /// encoder that asks ([`RtRenderPipeline::buffer_reaches`]).
 +    reaches: OnceLock<StageReaches<2>>,
+     /// What [`RenderPipeline::hold`] gave it.
+     held: OnceLock<Arc<dyn Any + Send + Sync>>,
  }
- 
- /// A render pipeline state's rasterization fields as its descriptor set them, for the first line
-@@ -292,6 +298,13 @@ impl RtRenderPipeline {
+@@ -291,6 +295,13 @@ impl RtRenderPipeline {
          }
      }
  
@@ -1338,11 +1307,11 @@ index caab381f7f80fd11476d9771b85cb6b9a99ed71c..208bf1dd79ad0d510c4d8fb04a4958f0
      /// The samplers it numbers, in rt's order.
      pub fn samplers(&self) -> &[rt::NumberedSampler] {
          self.lease.samplers()
-@@ -764,6 +777,7 @@ fn state(
+@@ -816,6 +827,7 @@ fn state(
          raster: shape.raster,
          formats: shape.formats,
          functions: shape.functions,
 +        reaches: OnceLock::new(),
+         held: OnceLock::new(),
      }))
  }
- 
