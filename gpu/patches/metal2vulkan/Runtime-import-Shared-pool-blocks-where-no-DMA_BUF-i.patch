@@ -57,7 +57,7 @@ index 2ec64689e041944b4940cc99ade24759164f8b53..b4e118e21ef069f0eff934ba3112f6d9
    never reads it back, and never reads the arguments.
  - Guest processes are not isolated from each other. One device serves every guest process, and
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 78f434addccfcc63890c924742930c091c05311a..4e25fabf983a9287c1514c5804e0d000db364ead 100644
+index b36ae353355f96c0e20f38b0d00f340973e45ab4..114b7f6dc717048dee3925b4724cab94e1d07988 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1434,8 +1434,22 @@ impl Device {
@@ -84,7 +84,7 @@ index 78f434addccfcc63890c924742930c091c05311a..4e25fabf983a9287c1514c5804e0d000
      }
  
      /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds
-@@ -2889,6 +2903,25 @@ impl Core {
+@@ -2896,6 +2910,25 @@ impl Core {
          (three.linear_tiling_features, three.optimal_tiling_features)
      }
  
@@ -902,10 +902,10 @@ index 5b06e80e2eb19a325e1239a457bed13a4b897209..5393a2331126bdc580ab935790d11a94
  mod index_tables;
  mod indirect;
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb 100644
+index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e0d5ba596 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1338,6 +1338,10 @@ struct Allocation {
+@@ -1379,6 +1379,10 @@ struct Allocation {
      /// allocation and closed when the allocation is freed.
      #[cfg(unix)]
      dmabuf: Option<Arc<std::os::fd::OwnedFd>>,
@@ -916,7 +916,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
      device_local: bool,
      memory_type: u32,
      exported_dmabuf: bool,
-@@ -2192,7 +2196,10 @@ impl Pool {
+@@ -2233,7 +2237,10 @@ impl Pool {
      /// Configures the pool's sizing and idle-reclamation [`PoolSizing`].
      pub(crate) fn with_sizing(mut self, sizing: PoolSizing) -> Pool {
          self.sizing = sizing;
@@ -928,7 +928,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
          self
      }
  
-@@ -3156,6 +3163,8 @@ impl Pool {
+@@ -3203,6 +3210,8 @@ impl Pool {
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,
@@ -937,7 +937,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
                  memory_type: 0,
                  exported_dmabuf: false,
                  device_local: !spilled,
-@@ -4132,10 +4141,10 @@ fn ahead(core: &Core, store: Store) -> Result<Allocation, Unmade> {
+@@ -4179,10 +4188,10 @@ fn ahead(core: &Core, store: Store) -> Result<Allocation, Unmade> {
          id,
          None,
      ) {
@@ -952,7 +952,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
      allocation.made = (started, crate::host_time() - started);
      (core.counters).timed(Part::MakerMake, allocation.len, allocation.made.1, true);
      let (allocation, mapped) = core.pool.map_made(core, allocation, store.class(), false);
-@@ -5265,8 +5274,21 @@ fn make_allocation(
+@@ -5315,8 +5324,21 @@ fn make_allocation(
          true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
          false => Default::default(),
      };
@@ -976,7 +976,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
      let mut export_mem = vk::ExportMemoryAllocateInfo::default()
          .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
      let mut info = vk::BufferCreateInfo::default()
-@@ -5290,6 +5312,20 @@ fn make_allocation(
+@@ -5340,6 +5362,20 @@ fn make_allocation(
      // Capture flags are empty for external allocations.
      flags.flags |= allocate;
      let index = export_dmabuf_mt.unwrap_or_else(|| core.store_type(store));
@@ -997,7 +997,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
      let mut allocate_info = vk::MemoryAllocateInfo::default()
          .allocation_size(requirements.size.max(len))
          .memory_type_index(index)
-@@ -5297,10 +5333,13 @@ fn make_allocation(
+@@ -5347,10 +5383,13 @@ fn make_allocation(
      if replay.is_some() {
          allocate_info = allocate_info.push_next(&mut memory_at);
      }
@@ -1013,7 +1013,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
      // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
      // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
      let (memory, took) =
-@@ -5324,6 +5363,8 @@ fn make_allocation(
+@@ -5374,6 +5413,8 @@ fn make_allocation(
          mapping: None,
          #[cfg(unix)]
          dmabuf: None,
@@ -1022,7 +1022,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
          memory_type: index,
          exported_dmabuf: export_dmabuf,
          device_local: !took.spilled && core.device_local & (1 << index) != 0,
-@@ -5399,6 +5440,12 @@ fn make_allocation(
+@@ -5449,6 +5490,12 @@ fn make_allocation(
          free_allocation(core, allocation);
          return Err(Error::Limit(Limit::AllocationAddress { class, address }));
      }
@@ -1035,7 +1035,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
      if class == MemoryClass::Shared {
          // SAFETY: the memory type is host-visible, and the memory is not mapped.
          let mapped = unsafe {
-@@ -6278,6 +6325,8 @@ mod dmabuf_fit_tests {
+@@ -6328,6 +6375,8 @@ mod dmabuf_fit_tests {
              unit_len: ALLOCATION_LEN,
              mapping: None,
              dmabuf,
@@ -1044,7 +1044,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
              device_local: true,
              memory_type: 4,
              exported_dmabuf,
-@@ -6355,6 +6404,8 @@ mod dmabuf_fit_tests {
+@@ -6405,6 +6454,8 @@ mod dmabuf_fit_tests {
                  unit_len: PRIVATE_ALLOCATION_LEN,
                  mapping: None,
                  dmabuf: None,
@@ -1053,7 +1053,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..5264b85eea79e1cf7e2c6569ca9c9d6d
                  device_local: true,
                  memory_type: 0,
                  exported_dmabuf: false,
-@@ -6511,6 +6562,8 @@ mod dmabuf_fit_tests {
+@@ -6580,6 +6631,8 @@ mod dmabuf_fit_tests {
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,

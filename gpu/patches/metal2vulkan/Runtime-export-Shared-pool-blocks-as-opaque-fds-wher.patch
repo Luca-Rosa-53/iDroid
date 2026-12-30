@@ -32,7 +32,7 @@ Signed-off-by: Claude <noreply@anthropic.com>
  5 files changed, 388 insertions(+), 68 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 4e25fabf983a9287c1514c5804e0d000db364ead..aae91658e8d29e4ccc5d213854ecd3b914685dfd 100644
+index 114b7f6dc717048dee3925b4724cab94e1d07988..176afd99440940c7cd53dc57f15045876bcd1a1c 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1445,8 +1445,9 @@ impl Device {
@@ -456,10 +456,10 @@ index 2f5f13b7f06010f63d69af7e1f97cadb0aabc017..4daf07d614a47e6a52db08f2a5f93f30
                  (0..words).for_each(|word| at.add(word).write_volatile(mark(round, word)));
              };
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec22af00a1e 100644
+index 7d8fa9d86036f68f4bd51435d843f40e0d5ba596..1002169f92c1d2ddda957a60570bdfa3a49406cf 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -860,7 +860,8 @@ impl Memory {
+@@ -901,7 +901,8 @@ impl Memory {
          self.memory_type
      }
  
@@ -469,7 +469,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
      pub(crate) fn is_exported_dmabuf(&self) -> bool {
          self.exported_dmabuf
      }
-@@ -1338,6 +1339,9 @@ struct Allocation {
+@@ -1379,6 +1380,9 @@ struct Allocation {
      /// allocation and closed when the allocation is freed.
      #[cfg(unix)]
      dmabuf: Option<Arc<std::os::fd::OwnedFd>>,
@@ -479,7 +479,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
      /// The memory itself, where it was made outside Vulkan and imported ([`crate::hosted`]):
      /// `mapping` is its own mapping, and it goes once the allocation is freed.
      #[cfg(any(target_os = "android", target_os = "linux"))]
-@@ -3086,7 +3090,7 @@ impl Pool {
+@@ -3133,7 +3137,7 @@ impl Pool {
              .iter()
              .find(|a| a.id == memory.allocation)?;
          let fd = alloc.dmabuf.as_ref().map(Arc::clone)?;
@@ -488,7 +488,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
      }
  
      /// For the instruction budget's tests: a take of `len` bytes of `class` that lands in the
-@@ -3163,6 +3167,8 @@ impl Pool {
+@@ -3210,6 +3214,8 @@ impl Pool {
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,
@@ -497,7 +497,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
                  #[cfg(any(target_os = "android", target_os = "linux"))]
                  hosted: None,
                  memory_type: 0,
-@@ -5281,16 +5287,18 @@ fn make_allocation(
+@@ -5331,16 +5337,18 @@ fn make_allocation(
          _ => None,
      };
      #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -524,7 +524,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
      let mut info = vk::BufferCreateInfo::default()
          .flags(create)
          .size(len)
-@@ -5312,6 +5320,7 @@ fn make_allocation(
+@@ -5362,6 +5370,7 @@ fn make_allocation(
      // Capture flags are empty for external allocations.
      flags.flags |= allocate;
      let index = export_dmabuf_mt.unwrap_or_else(|| core.store_type(store));
@@ -532,7 +532,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
      let bits = requirements.memory_type_bits;
      #[cfg(any(target_os = "android", target_os = "linux"))]
      if let Some(hosted) = &hosted {
-@@ -5337,8 +5346,11 @@ fn make_allocation(
+@@ -5387,8 +5396,11 @@ fn make_allocation(
      if let (Some(hosted), Some(import)) = (&hosted, &mut import) {
          allocate_info = allocate_info.allocation_size(hosted.size).push_next(import);
      }
@@ -545,7 +545,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
      }
      // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
      // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
-@@ -5363,6 +5375,8 @@ fn make_allocation(
+@@ -5413,6 +5425,8 @@ fn make_allocation(
          mapping: None,
          #[cfg(unix)]
          dmabuf: None,
@@ -554,7 +554,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
          #[cfg(any(target_os = "android", target_os = "linux"))]
          hosted,
          memory_type: index,
-@@ -5468,11 +5482,25 @@ fn make_allocation(
+@@ -5518,11 +5532,25 @@ fn make_allocation(
          }
          #[cfg(unix)]
          if export_dmabuf {
@@ -585,7 +585,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
                  Err(error) => {
                      free_allocation(core, allocation);
                      return Err(error);
-@@ -6325,6 +6353,7 @@ mod dmabuf_fit_tests {
+@@ -6375,6 +6403,7 @@ mod dmabuf_fit_tests {
              unit_len: ALLOCATION_LEN,
              mapping: None,
              dmabuf,
@@ -593,7 +593,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
              #[cfg(any(target_os = "android", target_os = "linux"))]
              hosted: None,
              device_local: true,
-@@ -6404,6 +6433,7 @@ mod dmabuf_fit_tests {
+@@ -6454,6 +6483,7 @@ mod dmabuf_fit_tests {
                  unit_len: PRIVATE_ALLOCATION_LEN,
                  mapping: None,
                  dmabuf: None,
@@ -601,7 +601,7 @@ index 5264b85eea79e1cf7e2c6569ca9c9d6dd7774dbb..00f9325ee9e6730d9fe4b81267436ec2
                  #[cfg(any(target_os = "android", target_os = "linux"))]
                  hosted: None,
                  device_local: true,
-@@ -6562,6 +6592,8 @@ mod dmabuf_fit_tests {
+@@ -6631,6 +6661,8 @@ mod dmabuf_fit_tests {
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,
