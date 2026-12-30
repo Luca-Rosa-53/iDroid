@@ -5769,8 +5769,12 @@ class Host {
     {
       std::lock_guard<std::mutex> hold(h->pool_lock_);
       auto it = h->pool_pieces_.find(gpa);
-      if (it != h->pool_pieces_.end() && it->second.fd >= 0) close(it->second.fd);
+      if (it != h->pool_pieces_.end()) {
+        if (it->second.fd >= 0) close(it->second.fd);
+        g_slow.pool_piece(it->second.length, false);
+      }
       h->pool_pieces_[gpa] = {duped, fd_offset, len};
+      g_slow.pool_piece(len, true);
       h->pool_events_.push_back({true, gpa});
     }
     h->pool_cv_.notify_one();
@@ -5783,6 +5787,7 @@ class Host {
       auto it = h->pool_pieces_.find(gpa);
       if (it != h->pool_pieces_.end()) {
         if (it->second.fd >= 0) close(it->second.fd);
+        g_slow.pool_piece(it->second.length, false);
         h->pool_pieces_.erase(it);
       }
       h->pool_events_.push_back({false, gpa});

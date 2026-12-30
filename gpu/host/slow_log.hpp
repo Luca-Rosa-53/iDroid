@@ -8,6 +8,11 @@
 // threads that ran or waited for a CPU the most. One usual second a minute gets the same line, to
 // compare with. A thread that neither ran nor waited was asleep: on the GPU, a lock or a read.
 //
+// Once a minute of drawing a line says who holds the memory, as faults alone do not: what the
+// device has left and has in swap, what of the busiest app and of this host is in memory and in
+// swap, the Shared pool's pieces, which are neither process's and never go to swap, and all that
+// the Adreno driver allocated, where its file can be read.
+//
 // A sample a second reads two small files for each thread of the two processes, and nothing of any
 // other process but the apps ikernel named (Host::frame_thread).
 #pragma once
@@ -124,6 +129,94 @@ class SlowLog {
     return out;
   }
 
+  // Memory in KiB; negative where it could not be read.
+  struct Memory {
+    long total = -1, available = -1, swap_total = -1, swap_free = -1;
+    long app_resident = -1, app_swapped = -1, host_resident = -1, host_swapped = -1;
+    long pool = 0, gpu = -1;
+    uint32_t pool_added = 0, pool_removed = 0;
+  };
+
+  // The number of a "Name:   123 kB" line of a /proc file, or -1. `name` holds the colon.
+  static long field(const char* text, const char* name) {
+    const size_t len = strlen(name);
+    for (const char* line = text; line; line = strchr(line, '\n')) {
+      if (*line == '\n') ++line;
+      if (strncmp(line, name, len) == 0) {
+        char* end = nullptr;
+        const long n = strtol(line + len, &end, 10);
+        return end == line + len ? -1 : n;
+      }
+    }
+    return -1;
+  }
+
+  // The memory's line; what could not be read is left out.
+  static std::string text(const Memory& m) {
+    std::string out;
+    char part[128];
+    auto add = [&] { out += (out.empty() ? "" : "; ") + std::string(part); };
+    if (m.total > 0 && m.available >= 0) {
+      snprintf(part, sizeof part, "%ld of %ld MiB available", m.available >> 10, m.total >> 10);
+      add();
+    }
+    if (m.swap_total > 0 && m.swap_free >= 0) {
+      snprintf(part, sizeof part, "swap %ld of %ld MiB used", (m.swap_total - m.swap_free) >> 10,
+               m.swap_total >> 10);
+      add();
+    }
+    auto process = [&](const char* what, long resident, long swapped) {
+      if (resident < 0 || swapped < 0) return;
+      snprintf(part, sizeof part, "%s %ld MiB resident, %ld swapped", what, resident >> 10, swapped >> 10);
+      add();
+    };
+    process("app", m.app_resident, m.app_swapped);
+    process("host", m.host_resident, m.host_swapped);
+    if (m.pool_added) {
+      snprintf(part, sizeof part, "Shared pool %ld MiB, %u pieces made, %u given back", m.pool >> 10,
+               m.pool_added, m.pool_removed);
+      add();
+    }
+    if (m.gpu >= 0) {
+      snprintf(part, sizeof part, "GPU driver %ld MiB", m.gpu >> 10);
+      add();
+    }
+    return out;
+  }
+
+  // The memory now, with `app` (0: none) for the app's part.
+  Memory memory(int32_t app) const {
+    Memory m;
+    char path[48], file[4096];
+    if (slurp("/proc/meminfo", file)) {
+      m.total = field(file, "MemTotal:"), m.available = field(file, "MemAvailable:");
+      m.swap_total = field(file, "SwapTotal:"), m.swap_free = field(file, "SwapFree:");
+    }
+    auto process = [&](int32_t pid, long* resident, long* swapped) {
+      snprintf(path, sizeof path, "/proc/%d/status", pid);
+      if (!pid || !slurp(path, file)) return;
+      *resident = field(file, "VmRSS:"), *swapped = field(file, "VmSwap:");
+    };
+    process(app, &m.app_resident, &m.app_swapped);
+    process(getpid(), &m.host_resident, &m.host_swapped);
+    if (slurp("/sys/class/kgsl/kgsl/page_alloc", file)) {
+      char* end = nullptr;
+      const long long bytes = strtoll(file, &end, 10);
+      if (end != file && bytes >= 0) m.gpu = static_cast<long>(bytes >> 10);
+    }
+    m.pool = static_cast<long>(pool_bytes_.load(std::memory_order_relaxed) >> 10);
+    m.pool_added = pool_added_.load(std::memory_order_relaxed);
+    m.pool_removed = pool_removed_.load(std::memory_order_relaxed);
+    return m;
+  }
+
+  // A piece of the Shared pool came or went.
+  void pool_piece(uint64_t len, bool added) {
+    if (added) pool_bytes_.fetch_add(len, std::memory_order_relaxed);
+    else pool_bytes_.fetch_sub(len, std::memory_order_relaxed);
+    (added ? pool_added_ : pool_removed_).fetch_add(1, std::memory_order_relaxed);
+  }
+
   // A frame went to the display. Called on the display's thread.
   void frame() {
     const uint64_t now = mono_ns(), last = last_ns_.exchange(now, std::memory_order_relaxed);
@@ -146,6 +239,7 @@ class SlowLog {
       pthread_setname_np(pthread_self(), "rvg-slow");  // a background worker to FrameHint
       Process app, host;
       std::unordered_map<int32_t, uint64_t> ticks;
+      size_t drawn = 0;  // seconds with frames
       for (uint64_t then = mono_ns();; ) {
         sleep(1);
         const uint32_t frames = frames_.exchange(0, std::memory_order_relaxed);
@@ -169,6 +263,10 @@ class SlowLog {
               static_cast<double>(gap) / 1e6,
               same ? part(("app " + std::to_string(app.pid)).c_str(), app, app_now).c_str() : "no app",
               part("host", host, host_now).c_str());
+        }
+        if (++drawn % kSeconds == 0) {
+          const std::string line = text(memory(app_now.pid));
+          if (!line.empty()) say("the memory: %s", line.c_str());
         }
         app = std::move(app_now), host = std::move(host_now), then = now;
       }
@@ -248,6 +346,8 @@ class SlowLog {
 
   std::atomic<uint32_t> frames_{0};
   std::atomic<uint64_t> last_ns_{0}, gap_ns_{0};
+  std::atomic<uint64_t> pool_bytes_{0};
+  std::atomic<uint32_t> pool_added_{0}, pool_removed_{0};
   std::mutex lock_;
   std::vector<int32_t> apps_;  // oldest first
   std::vector<uint32_t> seconds_;

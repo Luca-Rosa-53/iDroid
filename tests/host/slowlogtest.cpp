@@ -57,6 +57,28 @@ int main() {
             "new ran 20 waited 0",
         "a process's part");
 
+  check(SlowLog::field("MemTotal:  12 kB\nMemAvailable:    7 kB\n", "MemAvailable:") == 7 &&
+            SlowLog::field("MemTotal: 12 kB\n", "MemTotal:") == 12 &&
+            SlowLog::field("XMemTotal: 12 kB\n", "MemTotal:") == -1 && SlowLog::field("", "MemTotal:") == -1,
+        "a field of a /proc file");
+  {
+    SlowLog::Memory m;
+    check(SlowLog::text(m).empty(), "nothing read, no line");
+    m.total = 11 << 20, m.available = 1300 << 10, m.swap_total = 8 << 20, m.swap_free = 1 << 20;
+    m.host_resident = 300 << 10, m.host_swapped = 200 << 10;
+    m.pool = 96 << 10, m.pool_added = 7, m.pool_removed = 1, m.gpu = 3 << 20;
+    check(SlowLog::text(m) ==
+              "1300 of 11264 MiB available; swap 7168 of 8192 MiB used; host 300 MiB resident, 200 swapped; "
+              "Shared pool 96 MiB, 7 pieces made, 1 given back; GPU driver 3072 MiB",
+          "the memory's line");
+    SlowLog log;
+    log.pool_piece(16 << 20, true), log.pool_piece(32 << 20, true), log.pool_piece(16 << 20, false);
+    m = log.memory(getpid());
+    check(m.pool == 32 << 10 && m.pool_added == 2 && m.pool_removed == 1, "the pool's pieces are counted");
+    check(m.total > 0 && m.available > 0 && m.app_resident > 0 && m.app_resident == m.host_resident,
+          "this machine's memory is read");
+  }
+
   SlowLog::Process self;
   self.pid = getpid();
   SlowLog::read(self);

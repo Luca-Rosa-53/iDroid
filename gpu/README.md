@@ -609,7 +609,9 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
 - `the slow second:` lines in `gpu-host.log`: written without any option for a second with
   clearly fewer frames than usual, with what the app's and the host's busiest threads ran
   and waited for a CPU, and their major faults. `the usual second:`, once a minute, is the
-  same line to compare with (`gpu/host/slow_log.hpp`).
+  same line to compare with (`gpu/host/slow_log.hpp`). `the memory:`, once a minute of
+  drawing, says who holds the device's memory: free and in swap, the app's, the host's, the
+  Shared pool's and, where it can be read, the GPU driver's.
 - `tests/guest/metaltri.m` also builds and runs on a Mac against the Mac's Metal: what a
   test expects is worth checking there before the transport is blamed.
 
