@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -25,6 +26,7 @@
 #include <string_view>
 
 #include "fileport.h"
+#include "frame_cadence.h"
 #include "gpu_link.h"
 #include "gpu_shm_rpc.h"
 #include "iosurface.h"
@@ -32,8 +34,10 @@
 #include "memobj.h"
 #include "path.h"
 #include "pidfd.h"
+#include "proc.h"
 #include "shm.h"
 #include "signals.h"
+#include "threads.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -867,6 +871,9 @@ struct CallStats {
 };
 std::mutex g_calls_lock;
 CallStats g_calls;
+
+// Which thread of this process draws its frames (note_work).
+frame_cadence::Holder g_frames;
 
 // Display colour matrix deduplication cache (fork-reset; socket uses the plain pool).
 std::mutex g_color_lock;
@@ -2131,6 +2138,7 @@ void reset_after_fork() {
   }
   new (&g_calls_lock) std::mutex();
   g_calls = {};
+  g_frames.tid = 0;
   new (&g_color_lock) std::mutex();
   g_color_unsupported = false;
   g_color_sent = false;
@@ -2439,6 +2447,29 @@ void on_unmap(uint64_t addr, uint64_t len) {
   pool_watch_invalidate_guest_range(addr, len);
 }
 
+// The calling thread gave the GPU work: in an app, the one that does for each frame goes before
+// what else runs (frame_cadence.h).
+void note_work() {
+  if (!threads::g_qos_nice || !proc::spawned_as_app() || threads::is_worker()) return;
+  static thread_local frame_cadence::Thread self;
+  static thread_local int32_t of = 0;
+  const int32_t pid = getpid();
+  if (of != pid) of = pid, self = {};  // a fork's child
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+  const auto now_ms = static_cast<uint32_t>(now.tv_sec * 1000ll + now.tv_nsec / 1000000);
+  const auto tid = static_cast<int32_t>(syscall(SYS_gettid));
+  const auto change = frame_cadence::hear(g_frames, self, tid, now_ms);
+  if (change == frame_cadence::Change::kNone) return;
+  const bool takes = change == frame_cadence::Change::kTakes;
+  const int was = getpriority(PRIO_PROCESS, 0);
+  threads::qos_nice_frames(takes);
+  static std::atomic<int> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 16)
+    logf("ikernel: pid %d: host thread %d %s its frames: nice %d -> %d", pid, tid,
+         takes ? "draws" : "no longer draws", was, getpriority(PRIO_PROCESS, 0));
+}
+
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                std::vector<uint8_t>& struct_out) {
@@ -2470,6 +2501,7 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
         return kIOReturnBadArgument;
       return iosurface::event_token(static_cast<uint32_t>(in[3]), exporting, in.first(3), out);
     }
+    if (selector == kRgfxSelDoorbell) note_work();
     if (!log_on(Log::kFrames) || selector == kRgfxSelWaitCompletions)
       return host_method(selector, in, struct_in, struct_out_max, out, struct_out, gpulink::kMethod,
                          true);

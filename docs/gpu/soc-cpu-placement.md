@@ -76,6 +76,19 @@ gap. After more than 250 ms of sparse updates that each took at most half their 
 to draw, the first interval of 50 ms or less requests the same headroom as a resume
 after a full pause. The log continues to record the measured duration.
 
+## The guest's thread that draws
+
+An app's main thread is of the user-interactive class, nice -4, and draws the frames of an app
+made with UIKit. A game often draws on a thread of its own at the default priority, nice 0, beside
+iOS's daemons and the thread that loads its world. `ikernel` finds that thread by what it does: it
+wakes the host with work for the GPU in nearly every tenth of a second, for three seconds and
+more (`kernel/frame_cadence.h`). It is then given nice -4 too, one thread of a process, until it
+stops. This moves no thread to another CPU and asks for no higher clock, so it makes no more heat
+by itself. The log says it once: `ikernel: pid N: host thread T draws its frames: nice 0 -> -4`.
+`--no-qos-nice` turns it off with the rest. In the slow seconds of `gpu-host`'s log, what the
+thread "waited" is what this is to lower: 130 to 180 ms of a second under 20 frames before it, on
+an SM8650 while a game loaded. What it gains there is not measured yet.
+
 ## Reading the clusters
 
 `/sys/devices/system/cpu/cpufreq/policyN/` holds one policy per cluster, each with
