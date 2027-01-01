@@ -29,10 +29,10 @@ Signed-off-by: Claude <noreply@anthropic.com>
  3 files changed, 98 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 1cbef8e714f3d537fe0fd9c5883108d9a409b79e..2ec64689e041944b4940cc99ade24759164f8b53 100644
+index e3e0cfd0cb63f4111960b389cf832416780eb310..d6f6aa9b6f41da0c23eb022561a6bfdf0c61ec11 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -5393,7 +5393,11 @@ all stores needed by the resumed rendering. Visibility queries and late stores k
+@@ -5399,7 +5399,11 @@ all stores needed by the resumed rendering. Visibility queries and late stores k
    an event ends its group, which goes at once as it is staged, and so does a presenting command
    buffer's last (see "Presenting"); so a command buffer that signals an event, in any segment, is
    staged only once its queue has room for it, as one held for room behind it is, and a wait for its

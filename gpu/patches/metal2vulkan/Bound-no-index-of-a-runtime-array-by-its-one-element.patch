@@ -22,26 +22,12 @@ second element the object does not hold. Any other is Whole.
 Upstream-Status: Pending
 Signed-off-by: Claude <noreply@anthropic.com>
 ---
- crates/metal2vulkan/src/cache/mod.rs         |  2 +-
  crates/metal2vulkan/src/memory/plan.rs       | 18 +++++-
  crates/metal2vulkan/src/memory/plan/tests.rs | 67 ++++++++++++++++++++
  crates/metal2vulkan/src/memory/provenance.rs | 19 ++++++
  crates/metal2vulkan/src/memory/window.rs     |  9 +--
- 5 files changed, 108 insertions(+), 7 deletions(-)
+ 4 files changed, 107 insertions(+), 6 deletions(-)
 
-diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 4ff0a2423aec66403fd9785687c9e6e036486387..d466c2389956ecc2382558ebcdcd2eabc04b1495 100644
---- a/crates/metal2vulkan/src/cache/mod.rs
-+++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -58,7 +58,7 @@ mod tests;
- /// unchanged version, and its bless records the version. Independent of the crate's version and of
- /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
- /// history.
--pub const SEMANTICS_VERSION: u32 = 2729;
-+pub const SEMANTICS_VERSION: u32 = 2730;
- 
- /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
- /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
 index 124799639cf9aeddd1793617ae0478f7401b4412..b15dcaeef25bbb2c4267d1fee39b928fdd438901 100644
 --- a/crates/metal2vulkan/src/memory/plan.rs

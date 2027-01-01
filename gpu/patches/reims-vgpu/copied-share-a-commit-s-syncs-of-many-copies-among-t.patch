@@ -33,7 +33,7 @@ Signed-off-by: Claude <noreply@anthropic.com>
  create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/copied/pool.rs
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 3e34b0de59e39f1292c2907306ed9ebd9b084819..59483caf4725c6adebfbb9cc65c08905dd5baae2 100644
+index db6c1508f6566b494afc1fd6a75511c7e723031f..8115f0ffde7338b260b03d87a44bd057fe1f8365 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 @@ -217,6 +217,11 @@
@@ -86,7 +86,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..59483caf4725c6adebfbb9cc65c08905
  
  /// The bytes a sync compares at a time.
  pub(super) const CHUNK: usize = 4096;
-@@ -1064,6 +1081,12 @@ impl CopyUse {
+@@ -1090,6 +1107,12 @@ impl CopyUse {
      fn is_written(&self) -> bool {
          self.writes_live && !self.writes.is_empty()
      }
@@ -99,7 +99,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..59483caf4725c6adebfbb9cc65c08905
  }
  
  /// The most disjoint runs of chunks a command buffer keeps for each of a copy's reads
-@@ -1755,6 +1778,7 @@ fn sync_in_part(
+@@ -1781,6 +1804,7 @@ fn sync_in_part(
      let clock = crate::os::OsClock::new();
      let began = clock.now_mono();
      let mut tally = Tally::default();
@@ -107,7 +107,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..59483caf4725c6adebfbb9cc65c08905
      for u in copies {
          if matches!(u.copied.kind, Kind::Unchanging { .. }) {
              tally.kinds[kind_at(u.copied.kind)].0 = true;
-@@ -1764,55 +1788,80 @@ fn sync_in_part(
+@@ -1790,55 +1814,80 @@ fn sync_in_part(
          if u.reads.is_empty() && u.writes.is_empty() {
              continue;
          }
@@ -229,7 +229,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..59483caf4725c6adebfbb9cc65c08905
  /// Before rt writes `texture`'s bytes on the CPU outside any command buffer (`replaceRegion:`),
  /// where it lies over a copy: the chunks it lies over are synced as a commit's use that can
  /// write them syncs them, so each has its base, and the bytes written stay in the copy until a
-@@ -3664,6 +3713,77 @@ mod tests {
+@@ -3690,6 +3739,77 @@ mod tests {
          Ok(())
      }
  

@@ -103,10 +103,10 @@ index 98a382030bdc516882814a7c6f8e2bd0566473f6..843ae063a7b01a50841f1e31ed647998
  CHECK(offsetof(RgfxSurfaceFacts, chroma_offset) == 0x10);
  CHECK(offsetof(RgfxSurfaceFacts, ycbcr_matrix) == 0x20);
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 7ad03b0b8a90825b07146dc8eb1c099cabee9903..ebac4ade92663a1f0aa88549c283c924ee8dc3a8 100644
+index bb734ab074acd72877e60a82220a7cd2a9db670c..58ab48c2ce9fdce13a4105d317db61b45940b62d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -3887,7 +3887,7 @@ mod tests {
+@@ -3906,7 +3906,7 @@ mod tests {
          assert!(device.new_command_queue().is_some());
          assert!(device.new_event().is_some());
          assert!(device.new_fence().is_some());
@@ -144,10 +144,10 @@ index 5ecb548e0ffedc79a46401a0608de91d8106356e..9485f0e3ff54dad2bca4c3621606ab52
              usage: 0x4,
              resource_index: Some((9, false)),
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 41cb30c657023d0359c7f771fdeb74787fa6b401..217294902df5dbb9f756bba162e47042088bacb5 100644
+index 0f84f1e8dc1ad3432e118a15cf8047a38806713c..e23fadfc755fadf10709560469db084bda5010fa 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -11034,8 +11034,8 @@ mod tests {
+@@ -11054,8 +11054,8 @@ mod tests {
                  .unwrap()
          };
  
@@ -158,7 +158,7 @@ index 41cb30c657023d0359c7f771fdeb74787fa6b401..217294902df5dbb9f756bba162e47042
          assert_eq!(dec.decode(&device, grant(1, 0).as_bytes()).unwrap(), Ok(()));
          assert_eq!(
              dec.decode(
-@@ -11054,17 +11054,17 @@ mod tests {
+@@ -11074,17 +11074,17 @@ mod tests {
          // Each context's ids, at both ends of its chunk.
          assert_eq!(made(&mut dec, obj(1, 1), 1), Ok(()));
          assert_eq!(made(&mut dec, obj(1, 2), 16), Ok(()));
@@ -180,7 +180,7 @@ index 41cb30c657023d0359c7f771fdeb74787fa6b401..217294902df5dbb9f756bba162e47042
              (obj(2, 5), RGFX_RESOURCE_ID_LIMIT),
              (obj(2, 6), 1 << 20),
              (obj(1, 6), u64::MAX),
-@@ -11115,7 +11115,7 @@ mod tests {
+@@ -11135,7 +11135,7 @@ mod tests {
                  0,
              ),
              obj_id: obj(1, 12),
@@ -189,7 +189,7 @@ index 41cb30c657023d0359c7f771fdeb74787fa6b401..217294902df5dbb9f756bba162e47042
              buffer_obj_id: obj(1, 10),
              offset: 0,
              bytes_per_row: 64 * 4,
-@@ -11148,7 +11148,7 @@ mod tests {
+@@ -11168,7 +11168,7 @@ mod tests {
          );
          assert_eq!(dec.decode(&device, grant(3, 0).as_bytes()).unwrap(), Ok(()));
          assert_eq!(made(&mut dec, obj(3, 1), 5), Ok(()));
@@ -198,7 +198,7 @@ index 41cb30c657023d0359c7f771fdeb74787fa6b401..217294902df5dbb9f756bba162e47042
      }
  
      /// A `RESOURCE_ID_SMALL_CHUNK` gives its context the 16 ids of its chunk, and no others. A
-@@ -11217,15 +11217,15 @@ mod tests {
+@@ -11237,15 +11237,15 @@ mod tests {
          assert_eq!(made(&mut dec, 2, 176), Ok(()));
          assert_eq!(made(&mut dec, 1, 130), Err(DecodeError::BadResourceId));
          assert_eq!(made(&mut dec, 2, 96), Err(DecodeError::BadResourceId));

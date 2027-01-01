@@ -171,7 +171,7 @@ index b386d20908191d04435a39172200fe7c88b9a2e5..fa10bc5191b7b57a1627309a8c7e6f38
      /// the access a dispatch of the state marks in its encoder's hazards for the texture bound
      /// there, read from the same interface: `ReadOnly` where the kernel samples, reads or only
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 2cb5e404cc49578f55dc3be7e1591e391abdfe45..9cbb87d511c67a45c2dda3d84e825785b54d401d 100644
+index a450c20c476e9c7534274865642a6dfaefd0b22b..ca1243e499f4e2b0283e25b4abd90e7f0e9d69a6 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -66,7 +66,7 @@ use crate::error::{

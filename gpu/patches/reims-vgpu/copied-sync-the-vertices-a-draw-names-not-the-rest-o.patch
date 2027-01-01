@@ -60,10 +60,10 @@ index abc608b814b54d352562dc83bf5d7c52f18f1612..6d21c22b5c010033d1fab28d32f97b2e
  /// grew are written: ten minutes. The two are several KB and some count changes in every minute
  /// of a VM in use: written at each look, they alone grew the log of a VM left running by 6 to
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index de133834ce12d4221ab562a78db3fae69f6a27d1..c2c19f8934ee71cdeb23cc32d36ca4d86c377a63 100644
+index 04343c10177c1eb23e6bb9187b3d4c5e2f9ab087..d232a7d22f6fcea4e63e8cb5fcef5bc7714c0ff8 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -3196,12 +3196,17 @@ fn copied(
+@@ -3199,12 +3199,17 @@ fn copied(
                  },
              );
              super::diag::copy_made(block.id);
@@ -101,7 +101,7 @@ index 7aab84143cc9a00be370982f82ec964e56b9c90f..20bf08d77018bf8a1afa9f7ee6cb1f26
          let stopped = self.command(&mut open, cmd).err();
          let functions = match (&stopped, &open.kernel) {
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031383c2b7c 100644
+index 63c95c237eb0e47434f0a08097fc506074576b0b..7bb8ee28d51f3bccc558c32ee4653012620c28f1 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 @@ -54,8 +54,12 @@
@@ -176,7 +176,7 @@ index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031
  /// The counters of the codes the commits and the completions count at each sync, with no lock
  /// (`crate::answer::Counter`): [`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`],
  /// [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`], [`SYNC_NS_CODE`], [`MERGE_NS_CODE`],
-@@ -1347,12 +1385,43 @@ impl PartSynced {
+@@ -1373,12 +1411,43 @@ impl PartSynced {
  /// for the command buffers that use it"), noted by its encoders as they set or declare an object
  /// over one, and taken at its commit.
  #[derive(Clone, Default)]
@@ -222,7 +222,7 @@ index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031
      }
  
      /// The command buffer uses `copied`, where it is a copy (an object over none holds `None`), in
-@@ -1369,28 +1438,9 @@ impl Used {
+@@ -1395,28 +1464,9 @@ impl Used {
          });
      }
  
@@ -253,7 +253,7 @@ index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031
      }
  
      /// The command buffer uses a Managed buffer with a device copy over `copied`, whose ranges
-@@ -1497,7 +1547,11 @@ impl Used {
+@@ -1523,7 +1573,11 @@ impl Used {
      /// clamped to the buffer's.
      pub(super) fn buffer_read_at(&self, buffer: &RtBuffer, offset: u64, len: u64) {
          let end = offset.saturating_add(len).min(buffer.byte_length());
@@ -266,7 +266,7 @@ index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031
      }
  
      /// The command buffer's work uses `texture`, writing where `writes`: the bytes of its copy it
-@@ -1552,7 +1606,12 @@ impl Used {
+@@ -1578,7 +1632,12 @@ impl Used {
          texture: &super::texture::RtTexture,
          writes: bool,
      ) {
@@ -280,7 +280,7 @@ index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031
      }
  
      /// The bytes of its copy `texture` lies over ([`texture_span`]).
-@@ -1608,15 +1667,20 @@ impl Used {
+@@ -1634,15 +1693,20 @@ impl Used {
          out
      }
  
@@ -306,7 +306,7 @@ index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031
      }
  }
  
-@@ -1913,15 +1977,16 @@ pub(super) fn before_cpu_write(texture: &super::texture::RtTexture) -> Result<()
+@@ -1939,15 +2003,16 @@ pub(super) fn before_cpu_write(texture: &super::texture::RtTexture) -> Result<()
      sync_in(&used.take(), false)
  }
  
@@ -326,7 +326,7 @@ index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031
              .map(|u| {
                  u.copied.writers_in_flight.fetch_add(1, Ordering::AcqRel);
                  u.copied.gpu_dirty.store(true, Ordering::Release);
-@@ -2330,8 +2395,8 @@ pub struct Copied {
+@@ -2356,8 +2421,8 @@ pub struct Copied {
      /// For [`Kind::Drops`]: whether a command buffer whose uses can write the copy was committed
      /// since the copy was last written whole with none in flight ([`Self::copy_drops`]).
      gpu_dirty: AtomicBool,
@@ -337,7 +337,7 @@ index 8254c965befbc065e4eeb270fe0194565769e8a0..a697454500225e9c0b1500e8bd787031
      writers_in_flight: AtomicUsize,
      /// When `true`, cache read-only chunks in CPU-cached [`Self::base`] on first sync instead of
      /// repeatedly reading from `self.copy` (avoids ~20x slower uncached/WC `vkMapMemory` reads).
-@@ -2986,7 +3051,7 @@ mod tests {
+@@ -3012,7 +3077,7 @@ mod tests {
      /// # Safety
      ///
      /// As `Copied::new`'s for `home`.
@@ -1065,10 +1065,10 @@ index 4d1dac5d5f19b0cefe40ab6a8b2ae34720c7cbd1..087d671fe020ec6d5e1176b5d22acd2a
  
      /// Once a draw or a dispatch can write a binding, the command buffer keeps every byte of its
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index ebac4ade92663a1f0aa88549c283c924ee8dc3a8..78ba6c2b823dd0a1291bf861c93dc9333f0e6c50 100644
+index 58ab48c2ce9fdce13a4105d317db61b45940b62d..8d78ee447129f284070d5d618c84de6c7c37fc4f 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -860,9 +860,10 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
+@@ -869,9 +869,10 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
  /// of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
  /// out before split framebuffer-fetch draws. `passes` is rt's [`rt::Metrics::passes`]: every
  /// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
@@ -1081,7 +1081,7 @@ index ebac4ade92663a1f0aa88549c283c924ee8dc3a8..78ba6c2b823dd0a1291bf861c93dc933
  pub fn write_pass_line() {
      let Some(m) = metrics() else {
          return;
-@@ -876,6 +877,9 @@ pub fn write_pass_line() {
+@@ -885,6 +886,9 @@ pub fn write_pass_line() {
          .zip(was.iter())
          .map(|(a, b)| a.saturating_sub(*b))
          .collect();

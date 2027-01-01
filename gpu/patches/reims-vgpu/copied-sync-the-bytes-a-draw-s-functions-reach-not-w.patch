@@ -45,10 +45,10 @@ Signed-off-by: Claude <noreply@anthropic.com>
  create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/copied/slots.rs
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 9d7f8320293f39f1186ad7b9ae86188f5e7963ed..de133834ce12d4221ab562a78db3fae69f6a27d1 100644
+index 1d926dc0a3ddbed34bf821ca991acec1266c6b3f..04343c10177c1eb23e6bb9187b3d4c5e2f9ab087 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -3130,13 +3130,17 @@ fn refused(
+@@ -3133,13 +3133,17 @@ fn refused(
          refuse();
          return None;
      }
@@ -212,7 +212,7 @@ index 2017a00535f83b71732ff213fd9a3e6880091b58..7aab84143cc9a00be370982f82ec964e
          }
          drop(open);
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe0194565769e8a0 100644
+index 8115f0ffde7338b260b03d87a44bd057fe1f8365..63c95c237eb0e47434f0a08097fc506074576b0b 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 @@ -31,9 +31,10 @@
@@ -284,7 +284,7 @@ index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe019456
  
  /// The fewest bytes a commit's uses reach for several threads to share its syncs (the module's
  /// docs, "Shared among threads"): under them the compare takes one thread about as long as the
-@@ -1091,7 +1110,7 @@ impl CopyUse {
+@@ -1117,7 +1136,7 @@ impl CopyUse {
  
  /// The most disjoint runs of chunks a command buffer keeps for each of a copy's reads
  /// and writes ([`Ranges`]). One more on either side takes the whole copy on that side.
@@ -293,7 +293,7 @@ index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe019456
  
  /// The chunks a command buffer can read or write. A read must never bridge a gap in the writes.
  #[derive(Clone, Debug, PartialEq, Eq)]
-@@ -1474,6 +1493,13 @@ impl Used {
+@@ -1500,6 +1519,13 @@ impl Used {
          self.buffer_ranges(buffer, false, std::iter::once(0..buffer.byte_length()));
      }
  
@@ -307,7 +307,7 @@ index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe019456
      /// The command buffer's work uses `texture`, writing where `writes`: the bytes of its copy it
      /// lies over, where it lies over a buffer that lives ([`texture_span`]), from the buffer's
      /// offset in the copy's block; every byte of the copy where it lies over no buffer (a heap's
-@@ -1779,6 +1805,7 @@ fn sync_in_part(
+@@ -1805,6 +1831,7 @@ fn sync_in_part(
      let began = clock.now_mono();
      let mut tally = Tally::default();
      let mut uses = Vec::with_capacity(copies.len());
@@ -315,7 +315,7 @@ index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe019456
      for u in copies {
          if matches!(u.copied.kind, Kind::Unchanging { .. }) {
              tally.kinds[kind_at(u.copied.kind)].0 = true;
-@@ -1788,8 +1815,17 @@ fn sync_in_part(
+@@ -1814,8 +1841,17 @@ fn sync_in_part(
          if u.reads.is_empty() && u.writes.is_empty() {
              continue;
          }
@@ -334,7 +334,7 @@ index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe019456
      let reached = uses
          .iter()
          .fold(0_usize, |all, (bytes, _)| all.saturating_add(*bytes));
-@@ -3746,7 +3782,10 @@ mod tests {
+@@ -3772,7 +3808,10 @@ mod tests {
                          // SAFETY: inside the pages, which no other thread touches here.
                          unsafe {
                              let at = (round * 5077 + n * 911) % (copied.len - 8);
@@ -346,7 +346,7 @@ index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe019456
                          }
                      }
                      used.take()
-@@ -4799,10 +4838,11 @@ mod tests {
+@@ -4825,10 +4864,11 @@ mod tests {
  
      #[test]
      fn part_synced_overflow_never_marks_gap_chunks_as_synced() -> Result<(), &'static str> {
@@ -360,7 +360,7 @@ index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe019456
          let len = TOTAL_CHUNKS * CHUNK;
          let mut pages = chunks(TOTAL_CHUNKS);
          let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
-@@ -4810,18 +4850,18 @@ mod tests {
+@@ -4836,18 +4876,18 @@ mod tests {
          let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
          let synced = PartSynced::default();
  
@@ -383,7 +383,7 @@ index 59483caf4725c6adebfbb9cc65c08905dd5baae2..8254c965befbc065e4eeb270fe019456
              let start = (2 * i * CHUNK).to_u64();
              start..start + CHUNK.to_u64()
          });
-@@ -4837,7 +4877,7 @@ mod tests {
+@@ -4863,7 +4903,7 @@ mod tests {
          // Write into untouched odd gap chunks (both inside and beyond the retained prefix)
          // and verify Part 3 synchronizes them into `copied.copy`.
          let early_gap = CHUNK;

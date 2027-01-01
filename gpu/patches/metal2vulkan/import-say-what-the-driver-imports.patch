@@ -16,7 +16,7 @@ Signed-off-by: Claude <noreply@anthropic.com>
  1 file changed, 73 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 54b4ac50dd315ef5a32c7f81679cacfe8468494a..31e74b9cec4c0bddafeb953f04fb2bd1e418de01 100644
+index 641b27e631ecf06fa6e489d862d0e929249aec2e..ef270fd2ee21208f2bade34aac97c17897cbdade 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -856,6 +856,79 @@ pub(crate) fn host_type_for(

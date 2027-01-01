@@ -26,23 +26,23 @@ Signed-off-by: Claude <noreply@anthropic.com>
 ---
  crates/metal2vulkan-runtime/README.md         |   6 +-
  crates/metal2vulkan-runtime/src/device.rs     |  35 +-
- crates/metal2vulkan-runtime/src/export.rs     |  64 +-
+ crates/metal2vulkan-runtime/src/export.rs     |  75 +-
  crates/metal2vulkan-runtime/src/hosted.rs     | 671 ++++++++++++++++++
  crates/metal2vulkan-runtime/src/lib.rs        |   2 +
- crates/metal2vulkan-runtime/src/memory.rs     |  71 +-
+ crates/metal2vulkan-runtime/src/memory.rs     |  74 +-
  crates/metal2vulkan-runtime/src/readback.rs   |  23 +
  .../metal2vulkan-runtime/src/tests/hosted.rs  | 101 +++
  crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
  .../src/tests/pass_barriers.rs                |   2 +
- 10 files changed, 958 insertions(+), 18 deletions(-)
+ 10 files changed, 970 insertions(+), 20 deletions(-)
  create mode 100644 crates/metal2vulkan-runtime/src/hosted.rs
  create mode 100644 crates/metal2vulkan-runtime/src/tests/hosted.rs
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 2ec64689e041944b4940cc99ade24759164f8b53..b4e118e21ef069f0eff934ba3112f6d96039ff71 100644
+index d6f6aa9b6f41da0c23eb022561a6bfdf0c61ec11..993c21e70a772bbb47b7c805e6dc706cdea2df13 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -6088,9 +6088,11 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+@@ -6094,9 +6094,11 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
    the two timestamp queries of a command buffer, which decide only its `gpu_start_time`, through
    arithmetic defined for every value and never later than its `gpu_end_time`, read with no wait
    once a host wait has seen its submission's progress value, so a pair the device never
@@ -57,15 +57,15 @@ index 2ec64689e041944b4940cc99ade24759164f8b53..b4e118e21ef069f0eff934ba3112f6d9
    never reads it back, and never reads the arguments.
  - Guest processes are not isolated from each other. One device serves every guest process, and
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index b36ae353355f96c0e20f38b0d00f340973e45ab4..114b7f6dc717048dee3925b4724cab94e1d07988 100644
+index b14acdbf225315b31dc0291f999a2784af7a5698..39c96545a01056a51de5598574fabdc5caa4c87f 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1434,8 +1434,22 @@ impl Device {
- 
-     /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF` fd
-     /// (available on Android drivers that pass the startup export + `mmap` coherence probe).
+@@ -1442,8 +1442,22 @@ impl Device {
+     /// GPU round-trip probe). On non-coherent memory types the pool blocks are maintained by
+     /// `Coherence`; consumers exposing their GPU address without binding them must declare the
+     /// block when [`Block::needs_coherence`](crate::Block::needs_coherence) is true.
 +    ///
-+    /// Where the driver exports no `DMA_BUF`, the first call looks for another way to the same: the
++    /// Where the driver's `DMA_BUF`s give none, the first call looks for another way to the same: the
 +    /// host's own memory, imported ([`Device::shared_dmabuf_report`]).
      pub fn exports_shared_dmabuf(&self) -> bool {
 -        self.shared.core.exports.shared_dmabuf()
@@ -83,8 +83,8 @@ index b36ae353355f96c0e20f38b0d00f340973e45ab4..114b7f6dc717048dee3925b4724cab94
 +        core.exports.find_shared(core)
      }
  
-     /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds
-@@ -2896,6 +2910,25 @@ impl Core {
+     /// Opts this device into backing `MemoryClass::Shared` pool allocations with CPU-mappable
+@@ -2907,6 +2921,25 @@ impl Core {
          (three.linear_tiling_features, three.optimal_tiling_features)
      }
  
@@ -111,10 +111,28 @@ index b36ae353355f96c0e20f38b0d00f340973e45ab4..114b7f6dc717048dee3925b4724cab94
          match class {
              MemoryClass::Private => self.memory_types.private,
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
-index 9abf9c78e85f3701fa5f91889c9d6d6a7c8b9c4f..adedf3a7ac3b485b133634599769d2656e9b7bc4 100644
+index 44da5d28bb2fe696a6fe46979edbe826efcbefd1..a0719dfa7048e3317d4bf75a2b8fdf748891d6d9 100644
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
-@@ -111,6 +111,11 @@ pub(crate) struct Exports {
+@@ -110,13 +110,16 @@ pub(crate) enum SharedDmaBuf {
+     /// (including non-coherent Shared memory types maintained by `Coherence`, where address-only
+     /// GPU accesses require declaring the block when `Block::needs_coherence` is true).
+     DmaHeapImport(u32),
++    /// Made outside Vulkan and imported ([`crate::hosted`]), where neither of those is found
++    /// ([`Exports::find_shared`]); always `HOST_COHERENT`.
++    Hosted(u32),
+ }
+ 
+ impl SharedDmaBuf {
+     /// The Vulkan memory type index used for Shared `DMA_BUF` pool allocations.
+     pub(crate) fn memory_type(self) -> u32 {
+         match self {
+-            Self::Export(mt) | Self::DmaHeapImport(mt) => mt,
++            Self::Export(mt) | Self::DmaHeapImport(mt) | Self::Hosted(mt) => mt,
+         }
+     }
+ }
+@@ -135,6 +138,11 @@ pub(crate) struct Exports {
      /// Shared pool over `dma-buf` descriptors (so hosts that disable the pool, e.g. `--no-pool`,
      /// keep the original non-exported Shared allocation behavior).
      shared_dmabuf_enabled: AtomicBool,
@@ -126,29 +144,35 @@ index 9abf9c78e85f3701fa5f91889c9d6d6a7c8b9c4f..adedf3a7ac3b485b133634599769d265
      /// Whether `VK_EXT_queue_family_foreign` is enabled, which a dma-buf's export needs.
      pub(crate) foreign: bool,
      /// Whether `VK_EXT_image_drm_format_modifier` is enabled, which a dma-buf's surface in place
-@@ -219,6 +224,8 @@ impl Exports {
+@@ -279,6 +287,8 @@ impl Exports {
              offered,
-             shared_dmabuf_memory_type,
+             shared_dmabuf,
              shared_dmabuf_enabled: AtomicBool::new(false),
 +            #[cfg(any(target_os = "android", target_os = "linux"))]
 +            hosting: std::sync::OnceLock::new(),
              foreign: enabled(ash::ext::queue_family_foreign::NAME),
              modifiers: enabled(ash::ext::image_drm_format_modifier::NAME),
              #[cfg(unix)]
-@@ -240,13 +247,54 @@ impl Exports {
+@@ -300,13 +310,60 @@ impl Exports {
  
-     /// Whether `MemoryClass::Shared` pool allocations can export a coherent, CPU-mappable `DMA_BUF`.
+     /// Whether `MemoryClass::Shared` pool allocations can provide a CPU-mappable `DMA_BUF`.
      pub(crate) fn shared_dmabuf(&self) -> bool {
--        self.shared_dmabuf_memory_type.is_some()
-+        self.shared_dmabuf_memory_type.is_some() || self.hosts().is_some()
+-        self.shared_dmabuf.is_some()
++        self.shared_dmabuf.is_some() || self.hosts().is_some()
 +    }
 +
 +    /// Looks for a way to give Shared pool allocations a file other processes map, once: the
 +    /// driver's own export where the startup probe found it, else memory made outside Vulkan.
 +    /// The way found, in words, or why there is none.
 +    pub(crate) fn find_shared(&self, core: &crate::device::Core) -> String {
-+        if let Some(index) = self.shared_dmabuf_memory_type {
-+            return format!("exported as dma-bufs in memory type {index}");
++        match self.shared_dmabuf {
++            Some(SharedDmaBuf::DmaHeapImport(index)) => {
++                return format!("imported from the dma-heap in memory type {index}")
++            }
++            Some(way) => {
++                return format!("exported as dma-bufs in memory type {}", way.memory_type())
++            }
++            None => {}
 +        }
 +        #[cfg(any(target_os = "android", target_os = "linux"))]
 +        let found = match self.hosting.get_or_init(|| {
@@ -160,15 +184,15 @@ index 9abf9c78e85f3701fa5f91889c9d6d6a7c8b9c4f..adedf3a7ac3b485b133634599769d265
 +            }
 +        }) {
 +            Ok(hosting) => format!(
-+                "no dma-buf export; imported from the host's own memory in memory type {}",
++                "no dma-buf export or dma-heap import; imported from the host's own memory in memory type {}",
 +                hosting.memory_type()
 +            ),
-+            Err(why) => format!("no dma-buf export, and none of the host's own memory: {why}"),
++            Err(why) => format!("no dma-buf export or dma-heap import, and none of the host's own memory: {why}"),
 +        };
 +        #[cfg(not(any(target_os = "android", target_os = "linux")))]
 +        let found = {
 +            let _ = core;
-+            "no dma-buf export".to_owned()
++            "no dma-buf export or dma-heap import".to_owned()
 +        };
 +        found
 +    }
@@ -184,33 +208,33 @@ index 9abf9c78e85f3701fa5f91889c9d6d6a7c8b9c4f..adedf3a7ac3b485b133634599769d265
 +        None
      }
  
-     /// Opts this device into exporting `MemoryClass::Shared` pool allocations as `DMA_BUF` fds.
-     /// Returns `true` when the startup probe passed and exporting is now enabled.
+     /// Opts this device into backing `MemoryClass::Shared` pool allocations with `DMA_BUF` fds.
+     /// Returns `true` when the startup probe passed and the pool `DMA_BUF` mode is now enabled.
      pub(crate) fn enable_shared_dmabuf(&self) -> bool {
--        if self.shared_dmabuf_memory_type.is_none() {
+-        if self.shared_dmabuf.is_none() {
 +        if !self.shared_dmabuf() {
              return false;
          }
          self.shared_dmabuf_enabled.store(true, Ordering::Release);
-@@ -256,10 +304,14 @@ impl Exports {
-     /// Memory type index for `MemoryClass::Shared` `DMA_BUF`-exported pool allocations when both
-     /// supported by the device and opted into via [`Self::enable_shared_dmabuf`].
-     pub(crate) fn shared_dmabuf_memory_type(&self) -> Option<u32> {
+@@ -315,10 +372,14 @@ impl Exports {
+ 
+     /// Active `SharedDmaBuf` strategy when supported and opted into via [`Self::enable_shared_dmabuf`].
+     pub(crate) fn shared_dmabuf_mode(&self) -> Option<SharedDmaBuf> {
 -        self.shared_dmabuf_enabled
 -            .load(Ordering::Acquire)
--            .then_some(self.shared_dmabuf_memory_type)
+-            .then_some(self.shared_dmabuf)
 -            .flatten()
 +        if !self.shared_dmabuf_enabled.load(Ordering::Acquire) {
 +            return None;
 +        }
 +        #[cfg(any(target_os = "android", target_os = "linux"))]
 +        if let Some(hosting) = self.hosts() {
-+            return Some(hosting.memory_type());
++            return Some(SharedDmaBuf::Hosted(hosting.memory_type()));
 +        }
-+        self.shared_dmabuf_memory_type
++        self.shared_dmabuf
      }
- }
  
+     /// Memory type index for `MemoryClass::Shared` `DMA_BUF` pool allocations when both
 diff --git a/crates/metal2vulkan-runtime/src/hosted.rs b/crates/metal2vulkan-runtime/src/hosted.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..2f5f13b7f06010f63d69af7e1f97cadb0aabc017
@@ -902,10 +926,10 @@ index 5b06e80e2eb19a325e1239a457bed13a4b897209..5393a2331126bdc580ab935790d11a94
  mod index_tables;
  mod indirect;
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e0d5ba596 100644
+index 710d0799018d9336eb1b3f25189403ca7cfa77cf..8bbedcdde7b398d38c2b883aa0c8d18bf41dbcfd 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1379,6 +1379,10 @@ struct Allocation {
+@@ -1387,6 +1387,10 @@ struct Allocation {
      /// allocation and closed when the allocation is freed.
      #[cfg(unix)]
      dmabuf: Option<Arc<std::os::fd::OwnedFd>>,
@@ -916,7 +940,7 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
      device_local: bool,
      memory_type: u32,
      exported_dmabuf: bool,
-@@ -2233,7 +2237,10 @@ impl Pool {
+@@ -2244,7 +2248,10 @@ impl Pool {
      /// Configures the pool's sizing and idle-reclamation [`PoolSizing`].
      pub(crate) fn with_sizing(mut self, sizing: PoolSizing) -> Pool {
          self.sizing = sizing;
@@ -928,7 +952,7 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
          self
      }
  
-@@ -3203,6 +3210,8 @@ impl Pool {
+@@ -3214,6 +3221,8 @@ impl Pool {
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,
@@ -936,8 +960,8 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
 +                hosted: None,
                  memory_type: 0,
                  exported_dmabuf: false,
-                 device_local: !spilled,
-@@ -4179,10 +4188,10 @@ fn ahead(core: &Core, store: Store) -> Result<Allocation, Unmade> {
+                 dmabuf_coherent: false,
+@@ -4192,10 +4201,10 @@ fn ahead(core: &Core, store: Store) -> Result<Allocation, Unmade> {
          id,
          None,
      ) {
@@ -952,7 +976,18 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
      allocation.made = (started, crate::host_time() - started);
      (core.counters).timed(Part::MakerMake, allocation.len, allocation.made.1, true);
      let (allocation, mapped) = core.pool.map_made(core, allocation, store.class(), false);
-@@ -5315,8 +5324,21 @@ fn make_allocation(
+@@ -5431,15 +5440,29 @@ fn make_allocation(
+     };
+     let export_dmabuf_mt = shared_dmabuf.map(crate::export::SharedDmaBuf::memory_type);
+     let export_dmabuf = export_dmabuf_mt.is_some();
+-    let dmabuf_coherent = matches!(shared_dmabuf, Some(crate::export::SharedDmaBuf::Export(_)))
+-        || (matches!(shared_dmabuf, Some(crate::export::SharedDmaBuf::DmaHeapImport(_)))
++    let dmabuf_coherent = matches!(
++        shared_dmabuf,
++        Some(crate::export::SharedDmaBuf::Export(_) | crate::export::SharedDmaBuf::Hosted(_))
++    ) || (matches!(shared_dmabuf, Some(crate::export::SharedDmaBuf::DmaHeapImport(_)))
+             && core.coherence.is_none());
+     let (create, allocate) = match core.capture_replay.is_ok() && !export_dmabuf {
          true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
          false => Default::default(),
      };
@@ -971,12 +1006,11 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
 +    };
 +    #[cfg(not(any(target_os = "android", target_os = "linux")))]
 +    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
-+    let imported = handle != vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 +    let mut external_buf = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
      let mut export_mem = vk::ExportMemoryAllocateInfo::default()
          .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
      let mut info = vk::BufferCreateInfo::default()
-@@ -5340,6 +5362,20 @@ fn make_allocation(
+@@ -5463,6 +5486,20 @@ fn make_allocation(
      // Capture flags are empty for external allocations.
      flags.flags |= allocate;
      let index = export_dmabuf_mt.unwrap_or_else(|| core.store_type(store));
@@ -997,23 +1031,22 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
      let mut allocate_info = vk::MemoryAllocateInfo::default()
          .allocation_size(requirements.size.max(len))
          .memory_type_index(index)
-@@ -5347,10 +5383,13 @@ fn make_allocation(
+@@ -5470,10 +5507,13 @@ fn make_allocation(
      if replay.is_some() {
          allocate_info = allocate_info.push_next(&mut memory_at);
      }
--    if export_dmabuf {
 +    #[cfg(any(target_os = "android", target_os = "linux"))]
 +    if let (Some(hosted), Some(import)) = (&hosted, &mut import) {
 +        allocate_info = allocate_info.allocation_size(hosted.size).push_next(import);
 +    }
-+    if export_dmabuf && !imported {
+     if matches!(shared_dmabuf, Some(crate::export::SharedDmaBuf::Export(_))) {
          allocate_info = allocate_info.push_next(&mut export_mem);
      }
 -    let bits = requirements.memory_type_bits;
-     // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
-     // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
-     let (memory, took) =
-@@ -5374,6 +5413,8 @@ fn make_allocation(
+     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+     let mut imported_dmabuf: Option<std::os::fd::OwnedFd> = None;
+     let alloc_result = match shared_dmabuf {
+@@ -5528,6 +5568,8 @@ fn make_allocation(
          mapping: None,
          #[cfg(unix)]
          dmabuf: None,
@@ -1021,8 +1054,8 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
 +        hosted,
          memory_type: index,
          exported_dmabuf: export_dmabuf,
-         device_local: !took.spilled && core.device_local & (1 << index) != 0,
-@@ -5449,6 +5490,12 @@ fn make_allocation(
+         dmabuf_coherent,
+@@ -5604,6 +5646,12 @@ fn make_allocation(
          free_allocation(core, allocation);
          return Err(Error::Limit(Limit::AllocationAddress { class, address }));
      }
@@ -1035,7 +1068,7 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
      if class == MemoryClass::Shared {
          // SAFETY: the memory type is host-visible, and the memory is not mapped.
          let mapped = unsafe {
-@@ -6328,6 +6375,8 @@ mod dmabuf_fit_tests {
+@@ -6491,6 +6539,8 @@ mod dmabuf_fit_tests {
              unit_len: ALLOCATION_LEN,
              mapping: None,
              dmabuf,
@@ -1044,7 +1077,7 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
              device_local: true,
              memory_type: 4,
              exported_dmabuf,
-@@ -6405,6 +6454,8 @@ mod dmabuf_fit_tests {
+@@ -6569,6 +6619,8 @@ mod dmabuf_fit_tests {
                  unit_len: PRIVATE_ALLOCATION_LEN,
                  mapping: None,
                  dmabuf: None,
@@ -1053,7 +1086,7 @@ index b52e0803d7281602b81f6d8ae3fc73820917935c..7d8fa9d86036f68f4bd51435d843f40e
                  device_local: true,
                  memory_type: 0,
                  exported_dmabuf: false,
-@@ -6580,6 +6631,8 @@ mod dmabuf_fit_tests {
+@@ -6745,6 +6797,8 @@ mod dmabuf_fit_tests {
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,
@@ -1213,13 +1246,13 @@ index 23bdd42b719e0e99188b269ff498193d99ea96ce..0fcf45db84eb2865539d5a02f131e0fa
  mod image_reads;
  mod imageblock;
 diff --git a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
-index 2ad9995a59b5bd15673f45a93af81f7b2250ab1f..9f01f869db8043989ed7d01a9de0bae25ef7b08f 100644
+index 2b4db979e793dd35e870b17f9616a0ca6edf04be..3bf842346f8196ae8dfbbeb82f7c165ed56c0bd4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
-@@ -529,6 +529,8 @@ const WRITES: &[(&str, &str, Ordered)] = &[
-     // One-shot startup dma-buf GPU coherence probe during `Device::new`, before `Submit` exists;
+@@ -532,6 +532,8 @@ const WRITES: &[(&str, &str, Ordered)] = &[
+     // One-shot startup dma-heap GPU round-trip probe during `Device::new`, before `Submit` exists;
      // closes its writes with a `TRANSFER -> HOST` barrier and submits via `submit_infos` + `queue_wait_idle`.
-     ("export.rs", "probe_dmabuf_gpu_coherence", Ordered::Caller),
+     ("export.rs", "probe_dma_heap_gpu_roundtrip", Ordered::Caller),
 +    // A submission of its own, waited for before the next, on no command buffer of the queue's.
 +    ("hosted.rs", "agrees", Ordered::Caller),
  ];
