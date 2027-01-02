@@ -57,6 +57,12 @@ int main() {
             "new ran 20 waited 0",
         "a process's part");
 
+  check(SlowLog::text(SlowLog::Work{100, 50, 200, 10, 1 << 20, 0, 300, 5000000},
+                      SlowLog::Work{4100, 350, 4400, 3510, 97 << 20, 12, 9300, 405900000}) ==
+            "; GPU work: 4000 command buffers (3500 of small copies, 96.0 MiB, 12 that signal) in 300 submissions, 4200 "
+            "encoders, 9000 barriers, 400 ms",
+        "the GPU library's part");
+
   check(SlowLog::field("MemTotal:  12 kB\nMemAvailable:    7 kB\n", "MemAvailable:") == 7 &&
             SlowLog::field("MemTotal: 12 kB\n", "MemTotal:") == 12 &&
             SlowLog::field("XMemTotal: 12 kB\n", "MemTotal:") == -1 && SlowLog::field("", "MemTotal:") == -1,

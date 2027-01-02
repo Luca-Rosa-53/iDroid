@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 01:34:06 +0000
+Subject: [PATCH] graphics: say what the device was given to do so far
+
+The counts a host can ask for are written in lines of a minute, and the
+render-pass figures in lines of ten seconds. A game's stutter is a second or
+less, so neither tells what it held.
+
+Add rvg_graphics_work(), which gives a host the command buffers, submissions,
+encoders, small copies, barriers and GPU time since the device was made. Read
+once a second, their rise says what a slow second was given.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |  7 +++++
+ crates/reims-vgpu-c/src/graphics.rs           | 21 +++++++++++++
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |  2 +-
+ .../src/rt_platform/device.rs                 | 30 +++++++++++++++++++
+ 4 files changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 050a190d53252cc37e8b02bd8797f61b892451d0..94446ac9b85313269c10a2669774d20147bed607 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1317,6 +1317,13 @@ bool rvg_quiesce_for_exit(uint64_t timeout_ms);
+ // and waits for no thread of the library's. Calls back: never.
+ void rvg_write_counts(void);
+ 
++// Writes what the process's Vulkan device was given to do so far into `out`, each since it was made:
++// the command buffers scheduled, the submissions they went in, the encoders, the command buffers of
++// small copies alone, the bytes those copied, how many of them signal an event, the barriers, and
++// the GPU's run in nanoseconds. False, with `out` as it was, before a device is made. It waits for
++// no thread. Calls back: never.
++bool rvg_graphics_work(uint64_t out[8]);
++
+ // Checks that the host's GPU and its driver compute, draw, sample, decode and read back right,
+ // and writes what each check says on stdout, a line at a time, each flushed: the library's build
+ // and the GPU with its driver, then a line a check: its name, which is written before the check
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 15364f042ed6ec6811a79238c07a2c40cba72388..bad13a8ff73d60d8ebdf3222f8624fcec63b53f1 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -1065,6 +1065,27 @@ pub extern "C" fn rvg_write_counts() {
+     })
+ }
+ 
++/// Writes what the process's Vulkan device was given to do so far into `out`, each since it was made:
++/// the command buffers scheduled, the submissions they went in, the encoders, the command buffers of
++/// small copies alone, the bytes those copied, how many of them signal an event, the barriers, and
++/// the GPU's run in nanoseconds. False, with `out` as it was, before a device is made. It waits for
++/// no thread. Calls back: never.
++///
++/// # Safety
++/// `out` must be writable for 8 `u64` values.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_work(out: *mut u64) -> bool {
++    ffi::export(|| {
++        let Some(vals) = reims_vgpu_vulkan::rt_platform::work_now().filter(|_| !out.is_null())
++        else {
++            return false;
++        };
++        // SAFETY: caller guarantees `out` holds 8 writable `u64` elements.
++        unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), out, vals.len()) };
++        true
++    })
++}
++
+ /// Copies the latest Vulkan device's probed linear render-target plane layout
+ /// (`[alignment, size_alignment, rt_tile_bytes, rt_header_bytes]`) into `out`.
+ ///
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index f1d75d6495ba9ff36ea74e3bb4d4f49765a921c2..770a10b9568d056fc335f22c7df62315f427e812 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -122,7 +122,7 @@ pub use buffer::{import_host_block, takes_pointer};
+ pub use command::RtCommandBuffer;
+ pub use compute::RtComputeEncoder;
+ pub use descriptor::{RateMapFields, RecordedPassDescriptor, TextureFields};
+-pub use device::{RtDevice, linear_plane_layout};
++pub use device::{RtDevice, linear_plane_layout, work_now};
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub use export::imported_back;
+ pub use function_table::{RtFunctionHandle, RtFunctionTable};
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 8d78ee447129f284070d5d618c84de6c7c37fc4f..f5a1e1ee29ccd22c9b668ef386526ed064bb0e10 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -180,6 +180,9 @@ counts! {
+     "rt-managed-copy-bytes" managed_bytes_captured;
+     "rt-bytes-copied" bytes_copied;
+     "rt-held-for-room" held_for_room, degrades;
++    "rt-small-copies" small_copies;
++    "rt-small-copy-bytes" small_copy_bytes;
++    "rt-small-copy-signals" small_copy_signals;
+     "rt-cache-writes-dropped" cache_writes_dropped, degrades;
+     "rt-cache-bytes-written" cache_bytes_written;
+     "rt-translations" translations;
+@@ -838,6 +841,33 @@ pub(super) fn metrics() -> Option<rt::Metrics> {
+     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.metrics())
+ }
+ 
++/// How many figures [`work_now`] gives.
++pub const WORK_FIGURES: usize = 8;
++
++/// What the process's device was given to do so far, each since it was made: the command buffers
++/// scheduled, the submissions they went in, the encoders, the command buffers of small plain copies
++/// alone, the bytes those copied and how many of them signal an event (`rt::Metrics::small_copies`),
++/// the barriers, and the GPU's run in nanoseconds. A host that reads them each second can say what a
++/// slow one held, which the lines of [`write_pass_line`] spread over ten. `None` before a device is
++/// made.
++pub fn work_now() -> Option<[u64; WORK_FIGURES]> {
++    metrics().map(|m| work_figures(&m))
++}
++
++/// The figures of `m` that [`work_now`] gives, in its order.
++fn work_figures(m: &rt::Metrics) -> [u64; WORK_FIGURES] {
++    [
++        m.commit_to_scheduled.iter().sum(),
++        m.submissions,
++        m.passes,
++        m.small_copies,
++        m.small_copy_bytes,
++        m.small_copy_signals,
++        m.barriers,
++        m.gpu_run_nanos,
++    ]
++}
++
+ /// The render-pass figures of the last [`write_pass_line`], with when it read them.
+ static PASS_LINE_LAST: crate::core::sync::Mutex<Option<(std::time::Instant, [u64; PASS_FIGURES])>> =
+     crate::core::sync::Mutex::new(None);

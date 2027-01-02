@@ -1,0 +1,729 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 01:33:07 +0000
+Subject: [PATCH] Runtime: let small copies fill a group by their bytes
+
+A command buffer joins a group while the members' expected GPU runs stay
+within GROUP_RUN, each expected to run as its queue's last ones did, and no
+more than four join while none of the queue's retires, as nothing tells that
+the next will not run long.
+
+Unreal Engine's Metal layer commits a command buffer for each texture it
+streams in. As a world loads these come in thousands, on a queue whose frames
+run for milliseconds, so they went four to a submission or fewer, two or three
+submissions in flight, and each of those waited behind a frame's rendering: a
+dozen textures for each submission the GPU completes, the next frame behind
+them. In 13 minutes of a phone's log 42,000 of some 130,000 command buffers
+waited behind a group that did not take them.
+
+A plain copy needs no such estimate: its bytes bound its run. Count what a
+command buffer records, and the plain copies among it. Where they are the
+same and copy at most 1 MiB, each counted as at least 64 KiB, expect the run
+of those bytes, count it as none of the four, and leave its group whole where
+the queue's run rises. Sixteen of the largest stay within GROUP_RUN.
+
+Three metrics say how many went so, their bytes, and how many of them signal
+an event, which still ends a group.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   8 +-
+ crates/metal2vulkan-runtime/src/blit.rs       |  51 +++++++-
+ crates/metal2vulkan-runtime/src/command.rs    |  55 +++++++++
+ crates/metal2vulkan-runtime/src/counters.rs   |   9 ++
+ crates/metal2vulkan-runtime/src/submit.rs     |  65 ++++++++--
+ .../metal2vulkan-runtime/src/tests/command.rs | 113 +++++++++++++++++-
+ .../src/tests/failed_submits.rs               |   5 +-
+ .../metal2vulkan-runtime/src/tests/managed.rs |  15 ++-
+ .../metal2vulkan-runtime/src/tests/surface.rs |   8 +-
+ 9 files changed, 307 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 993c21e70a772bbb47b7c805e6dc706cdea2df13..5222472779c575eb232b0c11b7bb4ca80dff6518 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5419,7 +5419,13 @@ all stores needed by the resumed rendering. Visibility queries and late stores k
+   while none of the queue's retires, since they join on an expected run no completion has updated:
+   in a replay stream on an RTX 3090, the most GPU time over four consecutive command buffers of a
+   queue was 385.1 ms, within a quarter of amdgpu's default job timeout of 2,000 ms, and over sixteen
+-  1,536.6 ms. The thread holds a segment whose event waits are not met, and its queue's later
++  1,536.6 ms. A command buffer of plain copies alone (between buffers, between textures, or between
++  the two, each one copy command), of at most 1 MiB, each copy counted as at least 64 KiB, needs no
++  such estimate: its bytes bound its run, 16 MiB as 16 ms, so it joins by them (or by its queue's
++  run where that is shorter), counts as none of the four, and leaves its group whole where the
++  queue's run rises (`Metrics::small_copies`). A program that commits a command buffer for each
++  texture it streams in, as Unreal Engine's Metal layer does, so has sixteen of them a submission.
++  The thread holds a segment whose event waits are not met, and its queue's later
+   command buffers behind it, while the segments before it run, so the host can see a signal the
+   command buffer makes before its wait. Other queues go on. Each queue groups on its own count: a
+   command buffer of a queue with nothing running is submitted at once, ahead of every command buffer
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 1c91625263d01893a12eb18c08c4f47a36ad6b80..e515e5173f61421f8bcba0caf11c908e9c96fd4e 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -193,6 +193,21 @@ pub(crate) struct Reach {
+     pub(crate) written: bool,
+ }
+ 
++/// The bytes of `size` texels held in `unit`s.
++fn unit_bytes(unit: CopyUnit, [width, height, depth]: [u32; 3]) -> u64 {
++    (u64::from(width.div_ceil(unit.block[0])) * u64::from(height.div_ceil(unit.block[1])))
++        .saturating_mul(u64::from(depth) * u64::from(unit.bytes))
++}
++
++/// The bytes `regions` of one image, held in `unit`s, copy.
++fn copied_bytes(unit: CopyUnit, regions: &[vk::ImageCopy]) -> u64 {
++    regions.iter().fold(0, |sum: u64, region| {
++        let (extent, layers) = (region.extent, region.src_subresource.layer_count);
++        let image = unit_bytes(unit, [extent.width, extent.height, extent.depth]);
++        sum.saturating_add(image.saturating_mul(u64::from(layers)))
++    })
++}
++
+ /// What the copy `chunks` between `buffers` reads and what it writes.
+ fn reaches(buffers: (vk::Buffer, vk::Buffer), chunks: BufferChunks) -> [Reach; 2] {
+     [
+@@ -293,6 +308,7 @@ impl CommandBuffer {
+         let mut building = self.open_encoder()?;
+         building.shadow_levels = None;
+         building.count(Metric::Passes);
++        building.copies().blit();
+         Ok(BlitCommandEncoder {
+             command_buffer: self.clone(),
+             core: Arc::clone(building.device.core()),
+@@ -319,8 +335,9 @@ impl BlitCommandEncoder {
+         }
+     }
+ 
++    /// The recording, for what records no command of its own.
+     fn building(&mut self) -> &mut Building {
+-        self.parts().1
++        self.settled().1
+     }
+ 
+     /// Records the executions of dispatches left so far, ahead of what the encoder records next.
+@@ -335,8 +352,16 @@ impl BlitCommandEncoder {
+         recorded
+     }
+ 
+-    /// The device and the recording, borrowed apart.
++    /// The device and the recording, borrowed apart, for a command about to be recorded: counted
++    /// as one that is no plain copy until its call says otherwise
++    /// ([`Copies`](crate::command::Copies)).
+     fn parts(&mut self) -> (&Arc<Core>, &mut Building) {
++        let (core, building) = self.settled();
++        building.copies().count();
++        (core, building)
++    }
++
++    fn settled(&mut self) -> (&Arc<Core>, &mut Building) {
+         self.finish_run();
+         let building = recording(&mut self.building);
+         building.settle_pass();
+@@ -633,6 +658,8 @@ impl BlitCommandEncoder {
+         ])?;
+         let (away, back) = (moves.away(), moves.back());
+         attach_copied(core, building, command, destination, away)?;
++        let unit = Side::of(source).unit;
++        let mut bytes = Some(0);
+         let device = &core.device;
+         let (named_read, named_write) = (source.copy_layout(read), destination.copy_layout(write));
+         // SAFETY: the command buffer records outside any render pass and keeps both images until
+@@ -645,6 +672,7 @@ impl BlitCommandEncoder {
+                 if n > 0 {
+                     between(core, building, command);
+                 }
++                bytes = (unit.filter(|_| n == 0)).map(|unit| copied_bytes(unit, regions.as_ref()));
+                 device.cmd_copy_image(
+                     command,
+                     source.image(),
+@@ -656,6 +684,9 @@ impl BlitCommandEncoder {
+             }
+             close(core, building, command, back, destination.levels_alone());
+         }
++        if let Some(bytes) = bytes {
++            building.copies().copied(bytes);
++        }
+         building.count_by(Metric::HomeMoves, home_moves(away) + home_moves(back));
+         Ok(())
+     }
+@@ -1198,6 +1229,7 @@ impl BlitCommandEncoder {
+                 );
+             }
+         }
++        recording(&mut self.building).copies().more(chunks.size);
+         Ok(true)
+     }
+ 
+@@ -1249,6 +1281,7 @@ impl BlitCommandEncoder {
+             }
+         }
+         building.wrote_memory();
++        building.copies().more(chunks.size);
+         true
+     }
+ 
+@@ -1290,6 +1323,9 @@ impl BlitCommandEncoder {
+         }
+         // Until the run closes.
+         building.wrote_memory();
++        if chunks.chunk == chunks.size {
++            building.copies().copied(chunks.size);
++        }
+         self.run = Some(Run::Copies(CopyRun::of(command, *sides)));
+         Ok(())
+     }
+@@ -1440,6 +1476,7 @@ impl BlitCommandEncoder {
+         let device = &core.device;
+         let named = texture.copy_layout(layout);
+         let through = aside.map(|block| block.memory.range(0));
++        let mut plain = aside.is_none();
+         if let Some(block) = aside {
+             building.keep_block(block);
+             building.count(Metric::AsideCopies);
+@@ -1495,6 +1532,7 @@ impl BlitCommandEncoder {
+             }
+             for (n, slab) in copy.slabs().enumerate() {
+                 if n > 0 {
++                    plain = false;
+                     between(core, building, command);
+                 }
+                 for region in slab {
+@@ -1518,6 +1556,11 @@ impl BlitCommandEncoder {
+                 texture.levels_alone().filter(|_| into_image),
+             );
+         }
++        if plain {
++            building
++                .copies()
++                .copied(unit_bytes(copy.unit, copy.placed.size));
++        }
+         building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
+         Ok(())
+     }
+@@ -2130,7 +2173,9 @@ impl BlitCommandEncoder {
+         if buffer.held().1.is_none() || buffer.managed_overs().is_some() {
+             return self.read_back_range(buffer, 0, buffer.length());
+         }
+-        self.building().synchronize(buffer)
++        let building = self.building();
++        building.copies().count();
++        building.synchronize(buffer)
+     }
+ 
+     /// The bytes `[start, start + length)` of a Managed buffer's device copy into the consumer's
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 389cf226d162fe7eb7696bbf5d6c497c387ea165..cd42012ca725f09bead3fe76eeabdbd74158075a 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -802,6 +802,53 @@ pub(crate) struct Gpu {
+     /// A command of it may write through something other than its bound slots
+     /// ([`CommandBuffer::writes_unbound`]), so any Managed buffer's device copy (`crate::agreed`).
+     pub(crate) writes_unbound: bool,
++    /// Whether its commands are copies alone, and of how much.
++    pub(crate) copies: Copies,
++}
++
++/// What tells a command buffer of plain copies alone, whose GPU run its bytes bound, from any
++/// other: every command and encoder counted, and of these the plain copies and the encoders that
++/// only hold them, so that a command nothing here knows of makes the two differ.
++#[derive(Clone, Copy, Default)]
++pub(crate) struct Copies {
++    /// The encoders opened and the commands their calls recorded.
++    counted: u32,
++    /// Of `counted`, the blit encoders and the plain copies: one copy command each.
++    plain: u32,
++    /// The bytes the plain copies copy, each at least [`LEAST_COPY`].
++    bytes: u64,
++}
++
++/// The bytes the smallest copy counts as in [`Copies::bytes`]: its barriers and its command cost the
++/// GPU as much however few bytes it moves.
++const LEAST_COPY: u64 = 64 << 10;
++
++impl Copies {
++    /// An encoder opened, or one of its calls is about to record a command.
++    pub(crate) fn count(&mut self) {
++        self.counted = self.counted.saturating_add(1);
++    }
++
++    /// What was counted last is a blit encoder.
++    pub(crate) fn blit(&mut self) {
++        self.plain = self.plain.saturating_add(1);
++    }
++
++    /// The command counted last is one plain copy of `bytes`.
++    pub(crate) fn copied(&mut self, bytes: u64) {
++        self.plain = self.plain.saturating_add(1);
++        self.more(bytes);
++    }
++
++    /// One more plain copy of `bytes`, not counted: it joined others already recorded.
++    pub(crate) fn more(&mut self, bytes: u64) {
++        self.bytes = self.bytes.saturating_add(bytes.max(LEAST_COPY));
++    }
++
++    /// The bytes it copies, where it holds plain copies and nothing else.
++    pub(crate) fn alone(&self) -> Option<u64> {
++        (self.counted == self.plain && self.bytes > 0).then_some(self.bytes)
++    }
+ }
+ 
+ /// What a retired command buffer gives back to its device once its handlers returned.
+@@ -866,6 +913,7 @@ impl Gpu {
+             unbound,
+             late,
+             writes_unbound,
++            copies,
+         } = self;
+         empty(segments, SEGMENTS_KEPT);
+         empty(managed_imaged, KEPT_BOUND);
+@@ -879,6 +927,7 @@ impl Gpu {
+         *unbound = false;
+         *late = None;
+         *writes_unbound = false;
++        *copies = Copies::default();
+         Used {
+             recorder: recorder.take(),
+             ring: std::mem::take(ring),
+@@ -1239,6 +1288,7 @@ impl CommandBuffer {
+         let mut building = (state.building.take()).expect("an open command buffer is recording");
+         building.again = Again::default();
+         building.last_draw = LastDraw::default();
++        building.copies().count();
+         Ok(building)
+     }
+ 
+@@ -2441,6 +2491,11 @@ impl Building {
+         }
+     }
+ 
++    /// What its commands copy.
++    pub(crate) fn copies(&mut self) -> &mut Copies {
++        &mut self.gpu.copies
++    }
++
+     pub(crate) fn last(&mut self) -> &mut Segment {
+         let segments = &mut self.gpu.segments;
+         let last = segments.len() - 1;
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 7a06cc49f5f1d792732ba4e3be5d2fc442ec561b..e29e45bb6d884758e5cbbac4694580b46f96b41d 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -2239,6 +2239,15 @@ counted! {
+     /// another queue committed after them could go first. Counted as each is scheduled, its
+     /// scheduled handlers run as in a group. No Metal counterpart: Metal keeps no such room.
+     held_for_room: u64 = HeldForRoom,
++    /// Command buffers of plain copies alone, of at most 1 MiB, that went to the GPU: each joins a
++    /// group by its bytes, whatever its queue's other command buffers ran (the README's "Queues,
++    /// command buffers and events"). No Metal counterpart.
++    small_copies: u64 = SmallCopies,
++    /// The bytes those copied, each copy counted as at least 64 KiB.
++    small_copy_bytes: u64 = SmallCopyBytes,
++    /// Of [`small_copies`](Self::small_copies), those that signal an event, each of which ends its
++    /// group.
++    small_copy_signals: u64 = SmallCopySignals,
+     /// Encoders recorded: compute, blit and render.
+     passes: u64 = Passes,
+     /// Pipeline-barrier commands recorded into command buffers' work: one at the end of each
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 850b7fd8b8141585eb954a49b9c79fce5568cabc..053eacf21f4e40fb78e6fcf0b640adc58c4a4589 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -133,6 +133,23 @@ pub(crate) const UNSEEN_JOINS: usize = 4;
+ /// fill a group, so no more than that many unmeasured command buffers go in one job.
+ pub(crate) const UNMEASURED_RUN: u64 = GROUP_RUN / UNSEEN_JOINS as u64;
+ 
++/// The most bytes that plain copies alone make a small command buffer
++/// ([`Copies`](crate::command::Copies)): [`GROUP`] of them copy no more than [`COPY_RUN`]. The
++/// bytes of such a one tell its GPU run, so neither its queue's other command buffers' runs nor
++/// [`UNSEEN_JOINS`] keep it from a group. Unreal Engine's Metal layer commits a command buffer for
++/// each texture it streams in, thousands a second as a world loads, on the queue of its frames:
++/// four of them a submission, and two or three submissions in flight, each behind a frame's
++/// rendering, let a dozen through for each time the GPU completes one.
++pub(crate) const SMALL_COPIES: u64 = COPY_RUN / GROUP as u64;
++
++/// The expected GPU run of a command buffer that plain copies of `bytes` make alone, where it is
++/// small ([`SMALL_COPIES`]), its queue's being `run`: what its bytes take, or its queue's where
++/// that is shorter.
++pub(crate) fn small(bytes: Option<u64>, run: Option<u64>) -> Option<u64> {
++    let bytes = bytes.filter(|&bytes| bytes <= SMALL_COPIES)?;
++    Some(copied_run(bytes).min(run.unwrap_or(u64::MAX)))
++}
++
+ /// Whether a command buffer whose queue's expected run is `run` (none before one of its command
+ /// buffers retired with its GPU times) joins a held group whose members' expected runs sum to
+ /// `held`, `unseen` of them joined since the queue's last retirement: only while the sum with its
+@@ -1058,9 +1075,11 @@ struct Batch {
+     /// The copy-ins it took, which it keeps until it retires (`crate::capture`).
+     copy_ins: Vec<CopyIn>,
+     /// Its queue's completed command buffers when the last of its joins was counted, and the
+-    /// command buffers that joined since one of them completed ([`UNSEEN_JOINS`]).
++    /// command buffers that joined since one of them completed ([`UNSEEN_JOINS`]), but for the
++    /// small copies ([`SMALL_COPIES`]), which `small` counts, whenever they joined.
+     seen: u64,
+     unseen: usize,
++    small: usize,
+     /// It goes member by member ([`GROUP_RUN`], tested again as it goes).
+     apart: bool,
+     /// It was held as a pass ended, its queue without room ([`room`]); once closed, that it goes
+@@ -3096,7 +3115,7 @@ impl WorkState {
+         let waits = match &fifo.group {
+             Some(group) => {
+                 !group.leans.conflicts(&segments[0].overs)
+-                    && (signals || !group.takes(run, fifo.queue.retired()))
++                    && (signals || !group.takes(run, fifo.queue.retired(), is_small(pending)))
+                     && !fifo.goes(self.closed)
+             }
+             None => {
+@@ -3364,7 +3383,7 @@ impl WorkState {
+         let leads = pending.next == 0;
+         if let (true, Some(group)) = (leads, &fifo.group) {
+             let after = group.leads.last().copied().unwrap_or(0);
+-            if !group.takes(run, retired)
++            if !group.takes(run, retired, is_small(pending))
+                 || (!group.wrote.is_empty()
+                     && (self.changes.captured).names_written(
+                         after,
+@@ -3390,7 +3409,18 @@ impl WorkState {
+                 group.seen = retired;
+                 group.unseen = 0;
+             }
+-            group.unseen += 1;
++            match is_small(pending) {
++                true => {
++                    group.small += 1;
++                    let bytes = pending.gpu.copies.alone().unwrap_or(0);
++                    core.counters.count(Metric::SmallCopies);
++                    core.counters.count_by(Metric::SmallCopyBytes, bytes);
++                    if (pending.gpu.segments.iter()).any(|segment| !segment.signals.is_empty()) {
++                        core.counters.count(Metric::SmallCopySignals);
++                    }
++                }
++                false => group.unseen += 1,
++            }
+         }
+         group.leans.join(&segment.overs);
+         if let Some(coherence::Recorded {
+@@ -3571,6 +3601,7 @@ impl WorkState {
+             && group.takes(
+                 expects(&self.changes.captured, fifo, pending),
+                 fifo.queue.retired(),
++                is_small(pending),
+             )
+             && self.next_ready() == Some((index, false))
+     }
+@@ -3596,7 +3627,9 @@ impl WorkState {
+         }
+         // The bound again, with the expected run as it now stands: a completion since a join may
+         // have raised it.
+-        batch.apart = apart(batch.starts.len() as u64, fifo.queue.expected_run());
++        // The queue's run is none of a small copy's, whose bytes bound it.
++        let others = batch.starts.len() - batch.small;
++        batch.apart = apart(others as u64, fifo.queue.expected_run());
+         // A group held that goes with room goes as a completion left it, whatever else would have
+         // sent it now.
+         batch.held &= room(&fifo.in_flight, batch.run);
+@@ -3819,9 +3852,13 @@ impl WorkState {
+ impl Batch {
+     /// Whether a command buffer of its queue that leads joins it, the queue's expected run being
+     /// `run` and `retired` of its command buffers retired: while it holds fewer than [`GROUP`],
+-    /// as [`joins`] answers.
+-    fn takes(&self, run: Option<u64>, retired: u64) -> bool {
+-        let unseen = if self.seen == retired { self.unseen } else { 0 };
++    /// as [`joins`] answers; `small` where its bytes tell its run ([`SMALL_COPIES`]), so that none
++    /// of its queue need retire first.
++    fn takes(&self, run: Option<u64>, retired: u64, small: bool) -> bool {
++        let unseen = match self.seen == retired && !small {
++            true => self.unseen,
++            false => 0,
++        };
+         !self.pieces && self.count < GROUP && joins(self.run, unseen, run)
+     }
+ 
+@@ -4081,10 +4118,18 @@ fn copied(captured: &Captured, fifo: &Fifo, pending: &Pending) -> u64 {
+ 
+ /// The expected GPU run of `pending`, at the head of `fifo`: its queue's
+ /// (`QueueInner::expected_run`), and that of the copies it takes ahead of it, which are in no
+-/// command buffer's GPU times ([`copied_run`]); None where its queue's is not known.
++/// command buffer's GPU times ([`copied_run`]); None where its queue's is not known and it is no
++/// small copy, whose bytes tell its own ([`small`]).
+ fn expects(captured: &Captured, fifo: &Fifo, pending: &Pending) -> Option<u64> {
+     let copied = copied_run(copied(captured, fifo, pending));
+-    Some((fifo.queue.expected_run()?).saturating_add(copied))
++    let run = fifo.queue.expected_run();
++    let own = small(pending.gpu.copies.alone(), run).or(run)?;
++    Some(own.saturating_add(copied))
++}
++
++/// Whether `pending` is a small copy ([`SMALL_COPIES`]).
++fn is_small(pending: &Pending) -> bool {
++    small(pending.gpu.copies.alone(), None).is_some()
+ }
+ 
+ /// The first wait of `segment` met by neither the host's value nor a submitted signal.
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index e15630c904f2160a18eee840fc3e6920051f8494..fd652ab85664d8ceae6e398bc3ae88752adf3af3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -13,15 +13,17 @@
+ //! Shared memory settled as it retires there; and each command buffer
+ //! counted once in every stage histogram. Without a device: a push whose bytes the command buffer
+ //! holds is not recorded again; a queue's expected run rises to a longer run at once and halves
+-//! toward a shorter one; the join and send decisions of the group bound; the stage histograms'
+-//! bucket edges; the part of a span under the latest GPU spans, and the completion round's steps;
++//! toward a shorter one; the join and send decisions of the group bound; which command buffers are
++//! small copies; the stage histograms' bucket edges; the part of a span under the latest GPU spans, and the completion round's steps;
+ //! what every encoder's open and close moves held within its bound.
+ 
+-use crate::command::{CbState, CommandBuffer, Pushed};
++use crate::command::{CbState, CommandBuffer, Copies, Pushed};
+ use crate::complete::Round;
+ use crate::counters::{stage_bucket, STAGE_BUCKETS};
+ use crate::queue::next_run;
+-use crate::submit::{apart, copied_run, joins, COPY_RUN, GROUP_RUN, UNSEEN_JOINS};
++use crate::submit::{
++    apart, copied_run, joins, small, COPY_RUN, GROUP, GROUP_RUN, SMALL_COPIES, UNSEEN_JOINS,
++};
+ use crate::times::{Spans, SPANS_KEPT};
+ use crate::{BlitCommandEncoder, ComputeCommandEncoder, RenderCommandEncoder};
+ 
+@@ -211,6 +213,41 @@ fn a_command_buffer_joins_a_group_only_within_the_bound_tested_again_at_the_send
+     );
+ }
+ 
++/// A command buffer's copies are all it does only while every encoder and command counted is a blit
++/// encoder or a plain copy: any other leaves it none, and so does a command buffer that copies
++/// nothing. A small one's run is its bytes', or its queue's where that is shorter; a group of as many
++/// of the largest as one holds stays within the group's bound; one byte more is not small.
++#[test]
++fn a_command_buffer_of_plain_copies_alone_is_small_by_its_bytes() {
++    let blit = |bytes: &[u64]| {
++        let mut copies = Copies::default();
++        copies.count();
++        copies.blit();
++        for &bytes in bytes {
++            copies.count();
++            copies.copied(bytes);
++        }
++        copies
++    };
++    assert_eq!(Copies::default().alone(), None, "no command");
++    assert_eq!(blit(&[]).alone(), None, "no copy");
++    assert_eq!(blit(&[1 << 20]).alone(), Some(1 << 20));
++    assert_eq!(blit(&[4, 1 << 20]).alone(), Some((1 << 20) + (64 << 10)));
++    let mut joined = blit(&[1 << 17]);
++    joined.more(1 << 17);
++    assert_eq!(joined.alone(), Some(1 << 18), "a copy that joined another");
++    let mut other = blit(&[1 << 17]);
++    other.count();
++    assert_eq!(other.alone(), None, "another encoder, or another command");
++    let bound = copied_run(SMALL_COPIES);
++    assert_eq!(small(Some(SMALL_COPIES), None), Some(bound));
++    assert_eq!(small(Some(SMALL_COPIES), Some(GROUP_RUN)), Some(bound));
++    assert_eq!(small(Some(SMALL_COPIES), Some(10)), Some(10));
++    assert_eq!(small(Some(SMALL_COPIES + 1), Some(10)), None);
++    assert_eq!(small(None, Some(10)), None);
++    assert!(bound * GROUP as u64 <= GROUP_RUN);
++}
++
+ /// A queue's expected GPU run: its first command buffer's run; a longer run raises it at once, a
+ /// shorter one halves the way toward it, and the "none yet" mark (`u64::MAX`) is never a run.
+ #[test]
+@@ -4570,6 +4607,74 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// Small copies join a group by their bytes ([`SMALL_COPIES`](crate::submit::SMALL_COPIES)):
++    /// behind the busy work, on a queue whose command buffers ran as long as a group may, a full
++    /// group of command buffers of one copy each and two more go as two submissions, where a fill
++    /// each would go in as many submissions as fills. Every copy arrives, those into a buffer and
++    /// those into a texture read back.
++    #[test]
++    fn every_device_joins_small_copies_by_their_bytes() {
++        use crate::submit::GROUP;
++        use crate::{BufferLayout, StorageMode, TexturePlace};
++        each_device(|name, _, device| {
++            let mut arena = Arena::new(&device);
++            let (from, to) = (arena.buffer(), arena.buffer());
++            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::R32Uint, 1, 1);
++            d.storage_mode = StorageMode::Private;
++            d.usage = TextureUsage::SHADER_READ;
++            (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let texture = device.new_texture(&d, Some(4096)).expect("a texture");
++            let queue = queue(&device);
++            finished(name, &queue_fill(&queue, &from, 7));
++            let layout = BufferLayout {
++                offset: 0,
++                bytes_per_row: 4,
++                bytes_per_image: 4,
++            };
++            behind_busy(name, &device, &queue, |busy, before, _| {
++                let probe = queue.command_buffer().expect("a command buffer");
++                probe.queue().set_run_for_test(GROUP_RUN);
++                drop(probe);
++                let small = device.counters().metrics().small_copies;
++                let held: Vec<CommandBuffer> = (0..GROUP + 2)
++                    .map(|n| {
++                        let command_buffer = queue.command_buffer().expect("a command buffer");
++                        let mut blit = command_buffer.blit_command_encoder().expect("a blit");
++                        let (size, at) = ([1, 1, 1], TexturePlace::default());
++                        match n % 2 {
++                            0 => blit.copy_from_buffer(&from, layout, size, &texture, at),
++                            _ => blit.copy_from_texture_to_buffer(&texture, at, size, &to, layout),
++                        }
++                        .expect("a copy");
++                        blit.end_encoding();
++                        command_buffer.commit().expect("a commit");
++                        command_buffer
++                    })
++                    .collect();
++                for command_buffer in &held {
++                    within(name, || {
++                        command_buffer.status() != CommandBufferStatus::Committed
++                    });
++                }
++                let sent = || device.counters().metrics().submissions - before;
++                assert_eq!(sent(), AHEAD, "{name}: held behind the busy work");
++                queue.send_now(held.last().expect("a copy"));
++                within(name, || sent() > AHEAD + 1);
++                busy.open();
++                for command_buffer in &held {
++                    finished(name, command_buffer);
++                    assert_eq!(command_buffer.error(), None, "{name}");
++                }
++                assert_eq!(sent(), AHEAD + 2, "{name}: two groups");
++                let counted = device.counters().metrics().small_copies - small;
++                assert_eq!(counted, held.len() as u64, "{name}: each small");
++            });
++            assert_eq!(word(&to), 7, "{name}: through the texture");
++            drop((from, to, texture, arena, queue, device));
++        });
++    }
++
+     /// A queue keeps three submissions in flight: behind two running ones a commit goes at once,
+     /// alone, and the commit after it is held, both seen before the first busy one ends on the
+     /// GPU, by a host time read [`HOST_MARGIN`] before the busy work opens. The queue's expected
+diff --git a/crates/metal2vulkan-runtime/src/tests/failed_submits.rs b/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
+index acdb167203b5cfb8eb16cc088271e83239fec6a6..e67b65483a936292ce34c58b5b92323953a5c2d0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
++++ b/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
+@@ -652,6 +652,8 @@ fn a_texture_over_a_managed_buffer_a_withdrawn_clear_was_to_write_reads_its_byte
+ /// in one submission, a part each: the first writes one of the two, the second reads the other,
+ /// whose copy goes ahead of its commands. The second part's call fails, and so does its retry: the
+ /// second command buffer ends `OutOfMemory`, and a third reads the first one's bytes in the other.
++/// Each fills a word of its own too, as command buffers of small copies alone never go a part each
++/// (`crate::submit::SMALL_COPIES`).
+ #[test]
+ fn a_copy_a_withdrawn_reader_of_a_managed_texture_was_to_make_is_owed_still() {
+     each_device_in_both_forms(|name, _, device| {
+@@ -682,7 +684,7 @@ fn a_copy_a_withdrawn_reader_of_a_managed_texture_was_to_make_is_owed_still() {
+             "{name}: an image of its own"
+         );
+         let mut arena = Arena::new(&device);
+-        let (source, out) = (arena.buffer(), arena.buffer());
++        let (source, out, aside) = (arena.buffer(), arena.buffer(), arena.buffer());
+         let queue = queue(&device);
+         let (place, size) = (TexturePlace::default(), [WIDTH, HEIGHT, 1]);
+         let layout = |bytes_per_row| BufferLayout {
+@@ -694,6 +696,7 @@ fn a_copy_a_withdrawn_reader_of_a_managed_texture_was_to_make_is_owed_still() {
+             let command_buffer = queue.command_buffer().expect("a command buffer");
+             let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+             encode(&mut encoder).unwrap_or_else(|e| panic!("{name}: {e}"));
++            (encoder.fill_buffer(&aside, 0..4, 1)).unwrap_or_else(|e| panic!("{name}: {e}"));
+             encoder.end_encoding();
+             command_buffer
+         };
+diff --git a/crates/metal2vulkan-runtime/src/tests/managed.rs b/crates/metal2vulkan-runtime/src/tests/managed.rs
+index 2b27ed6ea7178b5053846355f13eb4787c31ea59..6d8cf80fcf362c8c9d7f3318cf3e194f6e1daaaa 100644
+--- a/crates/metal2vulkan-runtime/src/tests/managed.rs
++++ b/crates/metal2vulkan-runtime/src/tests/managed.rs
+@@ -3383,7 +3383,7 @@ pub(crate) mod on_device {
+             let (managed, mut bytes, texture, form) = over_texture(name, &device, cpu.id, true);
+             let before = over_rows(&bytes);
+             let mut arena = Arena::new(&device);
+-            let (r_read, c_read) = (arena.buffer(), arena.buffer());
++            let (r_read, c_read, aside) = (arena.buffer(), arena.buffer(), arena.buffer());
+             let queue = device.new_command_queue(16).expect("a queue");
+             let mut kept = Vec::new();
+             let mut counted = 0;
+@@ -3396,6 +3396,7 @@ pub(crate) mod on_device {
+                 }
+                 let room = counters.metrics().held_for_room;
+                 let reader = queue.command_buffer().expect("a command buffer");
++                fill_aside(&reader, &aside);
+                 read_over(&reader, &texture, &r_read);
+                 reader.commit().expect("a commit");
+                 within(name, || reader.status() == CommandBufferStatus::Scheduled);
+@@ -3504,6 +3505,15 @@ pub(crate) mod on_device {
+         over_read_before_a_capture(true);
+     }
+ 
++    /// Encodes a fill of `aside`, which no copy of the command buffer touches: command buffers of
++    /// small copies alone join a group past [`UNSEEN_JOINS`] (`crate::submit::SMALL_COPIES`), so
++    /// one held for room records more than those.
++    fn fill_aside(command_buffer: &CommandBuffer, aside: &Buffer) {
++        let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
++        (blit.fill_buffer(aside, 0..4, 1)).expect("a fill");
++        blit.end_encoding();
++    }
++
+     /// Encodes a copy of `from`'s bytes, packed, into the texture's texels.
+     fn write_over(command_buffer: &CommandBuffer, texture: &Texture, from: &Buffer) {
+         write_rows(command_buffer, texture, from, OVER_TEXELS[1]);
+@@ -3678,7 +3688,7 @@ pub(crate) mod on_device {
+             let (managed, bytes, texture, form) = over_texture(name, &device, cpu.id, true);
+             let len = over_rows(&bytes).len();
+             let mut arena = Arena::new(&device);
+-            let (pattern, r_read) = (arena.buffer(), arena.buffer());
++            let (pattern, r_read, aside) = (arena.buffer(), arena.buffer(), arena.buffer());
+             write(&pattern, 0, &vec![0x3C; len]);
+             let queue = device.new_command_queue(16).expect("a queue");
+             let mut kept = Vec::new();
+@@ -3693,6 +3703,7 @@ pub(crate) mod on_device {
+                 let metrics = counters.metrics();
+                 let (room, sent) = (metrics.held_for_room, metrics.submissions);
+                 let writer = queue.command_buffer().expect("a command buffer");
++                fill_aside(&writer, &aside);
+                 write_over(&writer, &texture, &pattern);
+                 writer.commit().expect("a commit");
+                 within(name, || writer.status() == CommandBufferStatus::Scheduled);
+diff --git a/crates/metal2vulkan-runtime/src/tests/surface.rs b/crates/metal2vulkan-runtime/src/tests/surface.rs
+index 9c4cf8ad93bcbf6bc16f6ec35db93d8ad85d45de..2cb36e271dac3ac9258271762e4cc9c569bf25ef 100644
+--- a/crates/metal2vulkan-runtime/src/tests/surface.rs
++++ b/crates/metal2vulkan-runtime/src/tests/surface.rs
+@@ -1117,7 +1117,8 @@ pub(crate) mod on_device {
+     /// and the consumer calls `external_writes_done`. Then, on one queue behind as many busy
+     /// submissions as a queue keeps in flight, a copy between two buffers that uses no plane (A)
+     /// and a read of both planes by a blit (B) join one group, sent member by member once a run of
+-    /// 1 s was seen (`QueueInner::ran`). The upload that leads the submission copies the block's
++    /// 1 s was seen (`QueueInner::ran`), each filling a buffer of its own too, as command buffers of
++    /// small copies alone never go so (`crate::submit::SMALL_COPIES`). The upload that leads the submission copies the block's
+     /// bytes into the planes' images for B, so the submission's parts (`submit::Part`) are the
+     /// uploads' own, ahead of the first member's, then one for each member: three
+     /// `vkQueueSubmit2` calls and none more. The uploads' part reads the block and hands it over
+@@ -1160,6 +1161,7 @@ pub(crate) mod on_device {
+             let (_mine_block, mine) = shared(&device, len);
+             let (_from_block, from) = shared(&device, 256);
+             let (_to_block, to) = shared(&device, 256);
++            let (_aside_block, aside) = shared(&device, 256);
+             let counters = device.counters();
+             let ahead = IN_FLIGHT as u64;
+             let queue = device.new_command_queue(64).expect("a queue");
+@@ -1168,10 +1170,14 @@ pub(crate) mod on_device {
+                 let a = queue.command_buffer().expect("a command buffer");
+                 let mut blit = a.blit_command_encoder().expect("an encoder");
+                 (blit.copy_from_buffer_to_buffer(&from, 0, &to, 0, 256)).expect("a copy");
++                (blit.fill_buffer(&aside, 0..4, 1)).expect("a fill");
+                 blit.end_encoding();
+                 a.commit().expect("a commit");
+                 let b = queue.command_buffer().expect("a command buffer");
+                 encode_read(&label, &b, &surface, planes, &mine);
++                let mut blit = b.blit_command_encoder().expect("an encoder");
++                (blit.fill_buffer(&aside, 4..8, 1)).expect("a fill");
++                blit.end_encoding();
+                 b.commit().expect("a commit");
+                 for command_buffer in [&a, &b] {
+                     within(&label, || {

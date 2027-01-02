@@ -6153,7 +6153,7 @@ int main(int argc, char** argv) {
   HeatLog::start(say);
   static Host host;
   static DisplayOut display(say, &g_slow);
-  g_slow.start(say);
+  g_slow.start(say, reinterpret_cast<SlowLog::ReadWork>(dlsym(RTLD_DEFAULT, "rvg_graphics_work")));
   host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20, reader_only)) return 1;

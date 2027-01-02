@@ -7,6 +7,8 @@
 // this host, the CPU time, the page faults that waited for storage or swap, what was read, and the
 // threads that ran or waited for a CPU the most. One usual second a minute gets the same line, to
 // compare with. A thread that neither ran nor waited was asleep: on the GPU, a lock or a read.
+// The line also says what the GPU library was given in that second: a game that streams its world
+// in commits thousands of small command buffers, which no count of frames shows.
 //
 // Once a minute of drawing a line says who holds the memory, as faults alone do not: what the
 // device has left and has in swap, what of the busiest app and of this host is in memory and in
@@ -38,6 +40,13 @@
 class SlowLog {
  public:
   using Say = void (*)(const char* fmt, ...);
+
+  // What the GPU library was given to do so far, as its rvg_graphics_work() fills it in this order.
+  struct Work {
+    uint64_t command_buffers = 0, submissions = 0, encoders = 0, small_copies = 0, small_copy_bytes = 0,
+             small_copy_signals = 0, barriers = 0, gpu_ns = 0;
+  };
+  using ReadWork = bool (*)(uint64_t* out);
 
   static constexpr size_t kThreadsShown = 7;
   static constexpr size_t kApps = 16;       // the most apps kept, the newest
@@ -127,6 +136,21 @@ class SlowLog {
       if (rose[i].major) out += " faulted " + std::to_string(rose[i].major);
     }
     return out;
+  }
+
+  // The GPU library's part of a line: what rose from `before` to `now`.
+  static std::string text(const Work& before, const Work& now) {
+    char text[224];
+    snprintf(text, sizeof text,
+             "; GPU work: %llu command buffers (%llu of small copies, %.1f MiB, %llu that signal) in %llu submissions, %llu "
+             "encoders, %llu barriers, %llu ms",
+             ull(since(before.command_buffers, now.command_buffers)),
+             ull(since(before.small_copies, now.small_copies)),
+             static_cast<double>(since(before.small_copy_bytes, now.small_copy_bytes)) / (1 << 20),
+             ull(since(before.small_copy_signals, now.small_copy_signals)),
+             ull(since(before.submissions, now.submissions)), ull(since(before.encoders, now.encoders)),
+             ull(since(before.barriers, now.barriers)), ull(since(before.gpu_ns, now.gpu_ns) / 1000000));
+    return text;
   }
 
   // Memory in KiB; negative where it could not be read.
@@ -233,11 +257,13 @@ class SlowLog {
     apps_.push_back(pid);
   }
 
-  // Samples for the process's life. `this` must live as long.
-  void start(Say say) {
-    std::thread([this, say] {
+  // Samples for the process's life. `this` must live as long. `read_work` may be null.
+  void start(Say say, ReadWork read_work = nullptr) {
+    std::thread([this, say, read_work] {
       pthread_setname_np(pthread_self(), "rvg-slow");  // a background worker to FrameHint
       Process app, host;
+      Work work;
+      bool worked = false;  // `work` is the last second's
       std::unordered_map<int32_t, uint64_t> ticks;
       size_t drawn = 0;  // seconds with frames
       for (uint64_t then = mono_ns();; ) {
@@ -246,7 +272,7 @@ class SlowLog {
         const uint64_t gap = gap_ns_.exchange(0, std::memory_order_relaxed);
         const uint64_t now = mono_ns();
         if (!frames) {  // the display is still: no scan
-          app = {}, host = {}, then = now;
+          app = {}, host = {}, then = now, worked = false;
           judge(0);
           continue;
         }
@@ -255,20 +281,24 @@ class SlowLog {
         if (app_now.pid) read(app_now);
         host_now.pid = getpid();
         read(host_now);
+        Work work_now;
+        static_assert(sizeof work_now == 8 * sizeof(uint64_t));
+        const bool works = read_work && read_work(&work_now.command_buffers);
         const Kind kind = judge(frames);
         if (kind != Kind::kNone && !host.threads.empty()) {
           const bool same = app.pid && app.pid == app_now.pid;
-          say("the %s second: %u frames in %.2f s (usually %u), the longest gap %.0f ms; %s; %s",
+          say("the %s second: %u frames in %.2f s (usually %u), the longest gap %.0f ms; %s; %s%s",
               kind == Kind::kSlow ? "slow" : "usual", frames, static_cast<double>(now - then) / 1e9, usual_,
               static_cast<double>(gap) / 1e6,
               same ? part(("app " + std::to_string(app.pid)).c_str(), app, app_now).c_str() : "no app",
-              part("host", host, host_now).c_str());
+              part("host", host, host_now).c_str(), works && worked ? text(work, work_now).c_str() : "");
         }
         if (++drawn % kSeconds == 0) {
           const std::string line = text(memory(app_now.pid));
           if (!line.empty()) say("the memory: %s", line.c_str());
         }
         app = std::move(app_now), host = std::move(host_now), then = now;
+        work = work_now, worked = works;
       }
     }).detach();
   }
