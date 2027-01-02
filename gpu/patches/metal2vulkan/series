@@ -134,3 +134,4 @@ Runtime-import-Shared-pool-blocks-where-no-DMA_BUF-i.patch
 Runtime-export-Shared-pool-blocks-as-opaque-fds-wher.patch
 own_pixel-follow-the-occupancy-test-of-the-fetch-tai.patch
 Runtime-let-small-copies-fill-a-group-by-their-bytes.patch
+Runtime-let-a-small-copy-s-signal-take-the-small-cop.patch

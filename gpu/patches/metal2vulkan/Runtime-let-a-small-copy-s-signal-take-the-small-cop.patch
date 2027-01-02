@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 11:14:42 +0000
+Subject: [PATCH] Runtime: let a small copy's signal take the small copies
+ behind it
+
+A signal ends its group, which goes at once: a waiter takes a signal staged
+as submitted, so none may wait behind a held group. Unreal Engine's Metal
+layer signals an event in every command buffer it streams a texture in with.
+Those joined no group by their bytes, and went one a submission: in an hour
+of a phone's log, 105 of the 113 worst seconds of a game held 116 to 3,012 of
+them, all but a handful signalling, in as many submissions.
+
+Let a small copy's signal first take its queue's next command buffer, where
+that is a small copy too, is committed and ready, and is the next to be
+staged over every queue. It waits for no commit that has not come. While a
+group holds such a signal, anything else that would be staged sends it
+first, so no waiter goes ahead of the signal it takes.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  4 +-
+ crates/metal2vulkan-runtime/src/event.rs      |  3 +-
+ crates/metal2vulkan-runtime/src/submit.rs     | 34 ++++++-
+ .../metal2vulkan-runtime/src/tests/command.rs | 88 ++++++++++++++++++-
+ 4 files changed, 121 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 5222472779c575eb232b0c11b7bb4ca80dff6518..572b5ab0a3d350c3f24c92ca964fa2a83250aa54 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -5396,7 +5396,9 @@ all stores needed by the resumed rendering. Visibility queries and late stores k
+   so, the held work committed first goes without room, and more of it after each further 15 s: a
+   driver may tell a lost device to a later submission alone (Known gaps, below).
+   Waiting for a place in the queue sends nothing. A segment that signals
+-  an event ends its group, which goes at once as it is staged, and so does a presenting command
++  an event ends its group, which goes at once as it is staged, but for a small copy's (below): that
++  group first takes the small copies of its queue that are the next to be staged, and goes before
++  anything else is. So does a presenting command
+   buffer's last (see "Presenting"); so a command buffer that signals an event, in any segment, is
+   staged only once its queue has room for it, as one held for room behind it is, and a wait for its
+   signal waits with it. While every submission its queue has in flight is behind another queue's, it
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+index 8e9474efbda3c21e716f33e224c5d9cb54366b81..c42d7d48edc85da30feab662a8895c9c69507294 100644
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -499,7 +499,8 @@ impl EventInner {
+ impl EventState {
+     /// From the submit thread, as the group that carries the signals it last staged goes in the
+     /// submission of progress `value`: they are pending until that submission completes. One group
+-    /// at a time holds signals not submitted, as a signal ends its group.
++    /// at a time holds signals not submitted, as a group that holds one goes before another
++    /// queue's is staged.
+     fn submitted_at(&mut self, value: u64) {
+         for (progress, _) in self.pending.iter_mut().rev() {
+             if *progress != UNSUBMITTED {
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 053eacf21f4e40fb78e6fcf0b640adc58c4a4589..7fa94988bf6dc3f21947e25d15d708eece875ce0 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -1080,6 +1080,9 @@ struct Batch {
+     seen: u64,
+     unseen: usize,
+     small: usize,
++    /// It holds the signal of a small copy, staged and so counted as submitted, and takes the next
++    /// small copy before it goes ([`WorkState::takes_small`]).
++    rings: bool,
+     /// It goes member by member ([`GROUP_RUN`], tested again as it goes).
+     apart: bool,
+     /// It was held as a pass ended, its queue without room ([`room`]); once closed, that it goes
+@@ -3281,7 +3284,16 @@ impl WorkState {
+         ended: &mut Vec<Ended>,
+     ) -> Step {
+         let counters = &core.counters;
+-        let Some((index, waits)) = self.next_ready() else {
++        let next = self.next_ready();
++        // A group that holds a signal goes before anything but the small copy it takes next is
++        // staged: a waiter takes the signal as submitted, and would go ahead of it.
++        let rings = |fifo: &Fifo| fifo.group.as_ref().is_some_and(|group| group.rings);
++        if let Some(index) = self.fifos.iter().position(rings) {
++            if next != Some((index, false)) || !self.takes_small(index) {
++                return Step::Goes(index);
++            }
++        }
++        let Some((index, waits)) = next else {
+             return Step::Idle;
+         };
+         if let Some((other, place)) = self.updater_waiting(index, waits) {
+@@ -3532,7 +3544,8 @@ impl WorkState {
+             fifo.spent.hold(hold.since, now, signaller);
+         }
+         // An event's signal goes at once, staged only with room: nothing waits on it behind a held
+-        // group, as a waiter takes a signal staged as submitted. So does a
++        // group, as a waiter takes a signal staged as submitted. A small copy's first takes the
++        // small copies that are the next to be staged (`takes_small`). So does a
+         // presenting command buffer's signal of the consumer's semaphore, which its present waits on
+         // once the command buffer is scheduled.
+         // End the group at a compute write, so a later draw has its own submission,
+@@ -3541,6 +3554,7 @@ impl WorkState {
+         group.compute_wrote |= segment.compute_wrote;
+         let signals =
+             segment.compute_wrote || !(staged.counted.is_empty() && staged.signals.is_empty());
++        let rings = !segment.compute_wrote && staged.signals.is_empty() && is_small(pending);
+         group.segments.push(staged);
+         pending.next += 1;
+         if pending.next < pending.gpu.segments.len() {
+@@ -3568,6 +3582,12 @@ impl WorkState {
+         // room the two would have been staged together.
+         let held_behind = (fifo.entries.front()).is_some_and(|entry| entry.held().is_some());
+         if signals {
++            if rings && self.takes_small(index) {
++                if let Some(group) = &mut self.fifos[index].group {
++                    group.rings = true;
++                }
++                return Step::Staged;
++            }
+             return Step::Goes(index);
+         }
+         if held_behind || !fifo.goes(stop) {
+@@ -3606,6 +3626,16 @@ impl WorkState {
+             && self.next_ready() == Some((index, false))
+     }
+ 
++    /// Whether the group of the FIFO at `index`, which goes at a small copy's signal it holds, first
++    /// takes its queue's next command buffer: a small copy too ([`SMALL_COPIES`]), and one a group
++    /// that goes for room would take ([`takes_next`](Self::takes_next)). Unreal Engine's Metal
++    /// layer signals an event in each command buffer it streams a texture in with, so they would
++    /// go one a submission.
++    fn takes_small(&self, index: usize) -> bool {
++        let next = (self.fifos[index].entries.front()).and_then(Entry::runs);
++        next.is_some_and(is_small) && self.takes_next(index)
++    }
++
+     /// The FIFO at `index`'s group, given the next progress value and the uploads of the commits
+     /// up to its last command buffer's ([`take_uploads`](Self::take_uploads)): the submission it
+     /// makes, with the progress value its uploads signal ahead of the group where the host waits
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index fd652ab85664d8ceae6e398bc3ae88752adf3af3..7a595c8778fc74c9aace8f9c59c60c3d70b6d906 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -4611,9 +4611,9 @@ pub(crate) mod on_device {
+     /// behind the busy work, on a queue whose command buffers ran as long as a group may, a full
+     /// group of command buffers of one copy each and two more go as two submissions, where a fill
+     /// each would go in as many submissions as fills. Every copy arrives, those into a buffer and
+-    /// those into a texture read back.
+-    #[test]
+-    fn every_device_joins_small_copies_by_their_bytes() {
++    /// those into a texture read back. With `signals`, each signals an event too, as a program that
++    /// streams textures has each do: they go in as few submissions.
++    fn small_copies_join(signals: bool) {
+         use crate::submit::GROUP;
+         use crate::{BufferLayout, StorageMode, TexturePlace};
+         each_device(|name, _, device| {
+@@ -4626,6 +4626,7 @@ pub(crate) mod on_device {
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let texture = device.new_texture(&d, Some(4096)).expect("a texture");
+             let queue = queue(&device);
++            let event = device.new_event().expect("an event");
+             finished(name, &queue_fill(&queue, &from, 7));
+             let layout = BufferLayout {
+                 offset: 0,
+@@ -4648,6 +4649,10 @@ pub(crate) mod on_device {
+                         }
+                         .expect("a copy");
+                         blit.end_encoding();
++                        if signals {
++                            let value = n as u64 + 1;
++                            (command_buffer.encode_signal_event(&event, value)).expect("a signal");
++                        }
+                         command_buffer.commit().expect("a commit");
+                         command_buffer
+                     })
+@@ -4671,7 +4676,82 @@ pub(crate) mod on_device {
+                 assert_eq!(counted, held.len() as u64, "{name}: each small");
+             });
+             assert_eq!(word(&to), 7, "{name}: through the texture");
+-            drop((from, to, texture, arena, queue, device));
++            drop((from, to, texture, arena, queue, event, device));
++        });
++    }
++
++    /// [`small_copies_join`] with no signal.
++    #[test]
++    fn every_device_joins_small_copies_by_their_bytes() {
++        small_copies_join(false);
++    }
++
++    /// [`small_copies_join`] with a signal in each.
++    #[test]
++    fn every_device_joins_small_copies_that_signal() {
++        small_copies_join(true);
++    }
++
++    /// A group of small copies that signal goes before a command buffer of another queue that waits
++    /// for one of them: behind the busy work, three copies, a waiter for the second's value and
++    /// three more copies, committed in that order, go as the first three copies, the waiter and the
++    /// last three, or, where the last three were scheduled while held for room before the waiter
++    /// was, as the six copies and the waiter. Either way the waiter goes behind the second copy and
++    /// reads what it copied, and nothing waits for ever. Which one a round has is the submit
++    /// thread's timing, so it goes four rounds.
++    #[test]
++    fn every_device_sends_small_copies_that_signal_before_their_waiter() {
++        each_device(|name, _, device| {
++            let mut arena = Arena::new(&device);
++            let (from, to, seen) = (arena.buffer(), arena.buffer(), arena.buffer());
++            let (copies, frames) = (queue(&device), queue(&device));
++            let event = device.new_event().expect("an event");
++            let copy = |queue: &CommandQueue, from: &Buffer, to: &Buffer| {
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut blit = command_buffer.blit_command_encoder().expect("a blit");
++                (blit.copy_from_buffer_to_buffer(from, 0, to, 0, 4)).expect("a copy");
++                blit.end_encoding();
++                command_buffer
++            };
++            for round in 0..4 {
++                let (first, word_of) = (round * 6, |round: u64| round as u32 + 7);
++                finished(name, &queue_fill(&copies, &from, word_of(round)));
++                finished(name, &queue_fill(&frames, &seen, 1));
++                behind_busy(name, &device, &copies, |busy, before, _| {
++                    let signal = |value: u64| {
++                        let command_buffer = copy(&copies, &from, &to);
++                        (command_buffer.encode_signal_event(&event, value)).expect("a signal");
++                        command_buffer.commit().expect("a commit");
++                        command_buffer
++                    };
++                    let mut all: Vec<_> = (first + 1..=first + 3).map(&signal).collect();
++                    let waiter = frames.command_buffer().expect("a command buffer");
++                    (waiter.encode_wait_for_event(&event, first + 2)).expect("a wait");
++                    let mut blit = waiter.blit_command_encoder().expect("a blit");
++                    (blit.copy_from_buffer_to_buffer(&to, 0, &seen, 0, 4)).expect("a copy");
++                    blit.end_encoding();
++                    waiter.commit().expect("a commit");
++                    all.extend((first + 4..=first + 6).map(&signal));
++                    let sent = || device.counters().metrics().submissions - before;
++                    assert_eq!(sent(), AHEAD, "{name}: held behind the busy work");
++                    copies.send_now(all.last().expect("a copy"));
++                    within(name, || sent() > AHEAD + 1);
++                    busy.open();
++                    all.push(waiter);
++                    for command_buffer in &all {
++                        finished(name, command_buffer);
++                        assert_eq!(command_buffer.error(), None, "{name}");
++                    }
++                    let groups = sent() - AHEAD;
++                    assert!((2..=3).contains(&groups), "{name}: {groups} submissions");
++                });
++                assert_eq!(
++                    word(&seen),
++                    word_of(round),
++                    "{name}: the waiter reads the copy"
++                );
++            }
++            drop((from, to, seen, arena, copies, frames, event, device));
+         });
+     }
+ 
