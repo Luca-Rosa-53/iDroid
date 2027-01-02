@@ -79,3 +79,4 @@ copied-sync-the-vertices-a-draw-names-not-the-rest-o.patch
 pool-say-how-Shared-blocks-get-their-files.patch
 fault-name-the-lost-compute-encoders-kernels-and-tex.patch
 graphics-say-what-the-device-was-given-to-do-so-far.patch
+state-raise-the-anisotropy-of-a-surface-s-samplers-w.patch

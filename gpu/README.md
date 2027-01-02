@@ -796,7 +796,12 @@ The restart is left out where the draw before, in the same rendering instance,
 was itself a split draw that fetched all the colours this one fetches.
 The in-pass barrier orders the first piece just as it orders later pieces.
 The `reims-vgpu: passes over` line in the GPU host's log counts skipped
-restarts.
+restarts. It also says the size of the largest pass with colour and depth, which is
+what an app draws its scene at before it scales it to the screen, and the most
+anisotropy an app's samplers asked for. **Settings → Display and graphics →
+Sharper textures in games** has the host raise the samplers that filter between
+texels and mip levels to 8× (`IDROID_ANISOTROPY`, 2 to 16); by default each is
+as its app asks.
 
 After the first split, a 4 × 8 grid tracks the union of the scissors of
 intervening ordinary colour draws. A later split can skip the restart when

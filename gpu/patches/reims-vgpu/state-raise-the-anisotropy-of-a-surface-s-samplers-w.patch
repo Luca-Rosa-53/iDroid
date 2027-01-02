@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 11:16:22 +0000
+Subject: [PATCH] state: raise the anisotropy of a surface's samplers where
+ asked
+
+A mobile build of a game asks for little or no anisotropic filtering, which
+its phone could not spare, and its roads and floors blur a few metres ahead.
+Let the host ask for more: IDROID_ANISOTROPY, 2 to 16, is the least
+anisotropy of each sampler that filters between texels and has mip levels.
+Shadow maps', effects' and texel-exact ones stay as the program makes them,
+and with the variable unset all do.
+
+Say on the pass line the size of the largest scene drawn, a pass with colour
+and depth, and the most anisotropy a sampler asked for: how sharp a game draws
+before its picture is scaled to the screen is otherwise nowhere.
+
+Upstream-Status: Pending
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ .../src/rt_platform/command.rs                |  3 +
+ .../src/rt_platform/descriptor.rs             | 10 +++
+ .../src/rt_platform/device.rs                 | 43 +++++++++-
+ .../src/rt_platform/state.rs                  | 81 ++++++++++++++++++-
+ 4 files changed, 133 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 0054b7cac361e26662df00fa6d67d14e6d45c117..3bc1220cca6cd9fdca10e2f7a81ffd4707ca4647 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -2047,6 +2047,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                 match encoder {
+                     Ok(encoder) => {
+                         super::precision::noted(sel, rt_pass.precision_notes());
++                        if let Some(size) = pass.scene() {
++                            super::device::note_scene(size);
++                        }
+                         let (mark, kept) = (self.opened(), self.kept.clone());
+                         let targets = pass.targets();
+                         for target in &targets {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index cdf5882394443f7699294832a69452a7153ea844..663c623e73a746b3d42aca43960503552f6bca74 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -209,6 +209,16 @@ impl RenderPassDesc<'_, RtPlatform> {
+         colors.chain(depth).chain(stencil)
+     }
+ 
++    /// The width and height of the pass's first colour attachment, where it draws with depth too: a
++    /// scene's, as a shadow map has no colour and an effect or an interface no depth.
++    pub(super) fn scene(&self) -> Option<[u32; 2]> {
++        self.depth.as_ref()?;
++        let first = self.attached().find(|a| matches!(a.point, Point::Color(_)))?;
++        let d = first.texture.rt().descriptor();
++        let at_level = |side: u32| side.checked_shr(first.at[0]).unwrap_or(0).max(1);
++        Some([at_level(d.width), at_level(d.height)])
++    }
++
+     /// rt's descriptor of the pass (the module's docs). `Err` names the first value Metal takes no
+     /// pass of: an action, resolve filter or visibility result type Metal has none of.
+     pub fn rt_pass(&self) -> Result<rt::RenderPassDescriptor, String> {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index f5a1e1ee29ccd22c9b668ef386526ed064bb0e10..47a22df0b22c5d8be3a9a7ae210fc2d1e46123fe 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -53,6 +53,7 @@
+ //! by.
+ 
+ use std::ptr::NonNull;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, OnceLock};
+ 
+ use ash::vk;
+@@ -872,6 +873,38 @@ fn work_figures(m: &rt::Metrics) -> [u64; WORK_FIGURES] {
+ static PASS_LINE_LAST: crate::core::sync::Mutex<Option<(std::time::Instant, [u64; PASS_FIGURES])>> =
+     crate::core::sync::Mutex::new(None);
+ 
++/// The largest scene drawn since the last [`write_pass_line`], as [`packed`]; 0 for none.
++static LARGEST_SCENE: AtomicU64 = AtomicU64::new(0);
++
++/// The most anisotropy a sampler state asked for so far, before `super::state` raises any.
++static MOST_ANISOTROPY: AtomicU64 = AtomicU64::new(0);
++
++/// A size whose order is its area's, then its width's.
++fn packed([width, height]: [u32; 2]) -> u64 {
++    let (width, height) = (u64::from(width.min(0x3fff)), u64::from(height.min(0x3fff)));
++    (width * height) << 28 | width << 14 | height
++}
++
++/// Notes a pass that draws a scene of `size` (`RenderPassDesc::scene`), for the pass line.
++pub(super) fn note_scene(size: [u32; 2]) {
++    LARGEST_SCENE.fetch_max(packed(size), Ordering::Relaxed);
++}
++
++/// Notes the anisotropy a sampler state asks for, for the pass line.
++pub(super) fn note_anisotropy(asked: u32) {
++    MOST_ANISOTROPY.fetch_max(u64::from(asked), Ordering::Relaxed);
++}
++
++/// What the pass line says of the scene and the samplers: `, the largest scene <w>x<h>, samplers
++/// ask for up to <n>x anisotropy`, the first part only where `scene` is one.
++fn scene_part(scene: u64, anisotropy: u64) -> String {
++    let scene = match scene {
++        0 => String::new(),
++        at => format!(", the largest scene {}x{}", at >> 14 & 0x3fff, at & 0x3fff),
++    };
++    format!("{scene}, samplers ask for up to {anisotropy}x anisotropy")
++}
++
+ /// How many figures the pass line carries ([`pass_figures`]).
+ const PASS_FIGURES: usize = 11;
+ 
+@@ -895,8 +928,8 @@ fn pass_figures(m: &rt::Metrics) -> [u64; PASS_FIGURES] {
+ /// Writes on stderr, where a line was written before, what rt's render passes cost since
+ /// then: `reims-vgpu: passes over <s> s: <n> passes, <n> restarts (<n> skipped), <n> in-pass
+ /// barriers, <n> in-place reads, <n> shadow copies (<MiB>), <n> plane copies (<MiB>), <n>
+-/// resolves, GPU <ms> ms`. Each restart (`rendering_interrupts`) stores and loads every attachment
+-/// of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
++/// resolves, GPU <ms> ms`, then [`scene_part`]. Each restart (`rendering_interrupts`) stores and
++/// loads every attachment of its pass over the whole render area; `fetch_restarts_skipped` are those metal2vulkan left
+ /// out before split framebuffer-fetch draws. `passes` is rt's [`rt::Metrics::passes`]: every
+ /// encoder's, compute and blit ones too, not render passes alone. A diagnostic, written beside
+ /// the counts by their periodic write (`write_changed_counts`, every minute), between them
+@@ -921,7 +954,7 @@ pub fn write_pass_line() {
+     }
+     let mib = |b: u64| b as f64 / 1048576.0;
+     let line = format!(
+-        "reims-vgpu: passes over {:.1} s: {} passes, {} restarts ({} skipped), {} in-pass barriers, {} in-place reads, {} shadow copies ({:.1} MiB), {} plane copies ({:.1} MiB), {} resolves, GPU {:.1} ms\n",
++        "reims-vgpu: passes over {:.1} s: {} passes, {} restarts ({} skipped), {} in-pass barriers, {} in-place reads, {} shadow copies ({:.1} MiB), {} plane copies ({:.1} MiB), {} resolves, GPU {:.1} ms{}\n",
+         now.0.duration_since(then).as_secs_f64(),
+         d[0],
+         d[1],
+@@ -934,6 +967,10 @@ pub fn write_pass_line() {
+         mib(d[8]),
+         d[9],
+         d[10] as f64 / 1e6,
++        scene_part(
++            LARGEST_SCENE.swap(0, Ordering::Relaxed),
++            MOST_ANISOTROPY.load(Ordering::Relaxed),
++        ),
+     );
+     let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/state.rs b/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
+index 803888950b64d2495e63f47a45a4eb7410be0114..62410e0d17bc6f1d46f579763327aafb30f1a282 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
+@@ -125,6 +125,36 @@ pub fn rt_sampler_descriptor(d: &SamplerDesc) -> Result<rt::SamplerDescriptor, S
+     Ok(s)
+ }
+ 
++/// The environment variable of the least anisotropy of the samplers that filter between texels and
++/// have mip levels, 2 to 16: for a program whose textures blur at a slant, as it asks for less than
++/// the device has to spare. Unset, each sampler is as its program asks.
++const LEAST_ANISOTROPY: &str = "IDROID_ANISOTROPY";
++
++/// [`LEAST_ANISOTROPY`]'s value, read once; `None` unset or where it is no such number.
++fn least_anisotropy() -> Option<u32> {
++    static LEAST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    *LEAST.get_or_init(|| {
++        let value = std::env::var(LEAST_ANISOTROPY).ok()?;
++        (value.parse().ok()).filter(|least| (2..=16).contains(least))
++    })
++}
++
++/// Raises the anisotropy of `s` to `least` where it samples a surface's texture: it filters
++/// between texels, near and far, and has mip levels to choose from. One that compares, reduces,
++/// reads at texel coordinates or has one level is an effect's or a shadow's, and stays as it is.
++fn sharpen(s: &mut rt::SamplerDescriptor, least: u32) {
++    let linear = rt::SamplerMinMagFilter::Linear;
++    if (s.min_filter, s.mag_filter) == (linear, linear)
++        && s.mip_filter != rt::SamplerMipFilter::NotMipmapped
++        && s.lod_max_clamp > s.lod_min_clamp
++        && s.compare_function == rt::CompareFunction::Never
++        && s.reduction_mode == rt::SamplerDescriptor::new().reduction_mode
++        && s.normalized_coordinates
++    {
++        s.max_anisotropy = s.max_anisotropy.max(least);
++    }
++}
++
+ /// rt's stencil descriptor of a face's `s`, every value set in field order.
+ fn rt_stencil(s: &StencilDesc) -> Result<rt::StencilDescriptor, String> {
+     let mut out = rt::StencilDescriptor::default();
+@@ -167,10 +197,14 @@ pub fn rt_depth_stencil_descriptor(
+ /// `newSamplerStateWithDescriptor:` on `device` (the module's docs): nil, counted, where a value
+ /// is one rt has none of, no index can be had, or rt refuses the state.
+ pub fn new_sampler_state(device: &RtObj<RtDevice>, desc: &SamplerDesc) -> Option<RtObj<RtSampler>> {
+-    let descriptor = match rt_sampler_descriptor(desc) {
++    let mut descriptor = match rt_sampler_descriptor(desc) {
+         Ok(descriptor) => descriptor,
+         Err(why) => return refused_metal(SAMPLER, &why),
+     };
++    super::device::note_anisotropy(descriptor.max_anisotropy);
++    if let Some(least) = least_anisotropy() {
++        sharpen(&mut descriptor, least);
++    }
+     let (index, own) = match desc.resource_index.unwrap_or(0) {
+         0 => match own_index(device) {
+             Ok(Some(index)) => (index, Some(index)),
+@@ -253,6 +287,51 @@ mod tests {
+     use crate::core::platform::device::GpuDevice as _;
+     use crate::rt_platform::{RtPlatform, RtRefusal as Kind};
+ 
++    /// A surface's sampler takes the least anisotropy, and keeps its own where that is more; a
++    /// shadow's, one of a single level and one that reads the nearest texel stay as they are.
++    #[test]
++    fn a_surface_s_sampler_alone_is_sharpened() {
++        let surface = SamplerDesc {
++            min_filter: Some(1),
++            mag_filter: Some(1),
++            mip_filter: Some(1),
++            ..SamplerDesc::default()
++        };
++        let after = |d: &SamplerDesc| {
++            let mut s = rt_sampler_descriptor(d).expect("rt's values");
++            sharpen(&mut s, 8);
++            s.max_anisotropy
++        };
++        assert_eq!(after(&surface), 8);
++        for (max_anisotropy, expected) in [(2, 8), (16, 16)] {
++            let asks = SamplerDesc {
++                max_anisotropy: Some(max_anisotropy),
++                ..surface.clone()
++            };
++            assert_eq!(after(&asks), expected);
++        }
++        for other in [
++            SamplerDesc {
++                compare_function: Some(3),
++                ..surface.clone()
++            },
++            SamplerDesc {
++                mip_filter: Some(0),
++                ..surface.clone()
++            },
++            SamplerDesc {
++                min_filter: Some(0),
++                ..surface.clone()
++            },
++            SamplerDesc {
++                normalized_coordinates: Some(false),
++                ..surface
++            },
++        ] {
++            assert_eq!(after(&other), 1);
++        }
++    }
++
+     /// Every value of a sampler descriptor is rt's type of it; an unset one is Metal's default;
+     /// a value rt has none of is named.
+     #[test]

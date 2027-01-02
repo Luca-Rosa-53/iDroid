@@ -266,6 +266,18 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
                 },
             ),
         ))
+        if (!cpu) add(Section(
+            footer = text(R.string.settings_sharp_textures_detail),
+            items = listOf(
+                SwitchItem(
+                    text(R.string.settings_sharp_textures), Gpu.sharpTextures(a),
+                    "anisotropic filtering texture quality games 各向异性 纹理 画质 游戏",
+                ) {
+                    Gpu.sharpTextures(a, it)
+                    a.changed()
+                },
+            ),
+        ))
         if (!Gpu.carriesBundledDriver(a)) return
         val drivers = Gpu.driverModes(a)
         val driver = drivers.indexOf(Gpu.DriverMode.current(a)).coerceAtLeast(0)

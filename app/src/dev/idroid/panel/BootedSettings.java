@@ -49,6 +49,7 @@ final class BootedSettings {
         now.put("driver", Gpu.DriverMode.current(c).name());
         now.put("turnip", Gpu.TurnipMode.current(c).name());
         now.put("cpu", "" + Gpu.cpuChosen(c));
+        now.put("sharp_textures", "" + Gpu.sharpTextures(c));
         return now;
     }
 

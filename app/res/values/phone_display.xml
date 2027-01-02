@@ -21,4 +21,6 @@
     <string name="settings_dynamic_island_always">Always</string>
     <string name="settings_lock_screen">Lock Screen</string>
     <string name="settings_lock_screen_detail">Locks iOS when you leave iDroid or Android\'s screen turns off. There is no passcode, so this is not protection; Android\'s lock is.</string>
+    <string name="settings_sharp_textures">Sharper textures in games</string>
+    <string name="settings_sharp_textures_detail">Roads, floors and walls seen at an angle stay sharp in the distance. Uses more of the GPU.</string>
 </resources>

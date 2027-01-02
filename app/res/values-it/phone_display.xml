@@ -21,4 +21,6 @@
     <string name="phone_points_iphone14">iPhone 14 · 390 × 844 pt per app con tastiera sovrapposta</string>
     <string name="settings_lock_screen">Schermata di blocco</string>
     <string name="settings_lock_screen_detail">Blocca iOS quando esci da iDroid o lo schermo di Android si spegne e lo risveglia sulla propria Schermata di blocco quando torni. Non è presente alcun codice ospite, quindi non offre protezione; la protezione è il blocco di Android.</string>
+    <string name="settings_sharp_textures">Texture più nitide nei giochi</string>
+    <string name="settings_sharp_textures_detail">Strade, pavimenti e muri visti di taglio restano nitidi anche in lontananza. Usa di più la GPU.</string>
 </resources>

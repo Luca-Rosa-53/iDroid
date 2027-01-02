@@ -269,6 +269,7 @@ final class Gpu {
                 if (device == Device.VISION) Collections.addAll(cmd,
                         "--env", "IDROID_SHARED_TEXTURES=1",
                         "--env", "IDROID_VISION_MONO=1");
+                if (sharpTextures(c)) Collections.addAll(cmd, "--env", "IDROID_ANISOTROPY=8");
                 cmd.addAll(hostFlags(home));
                 PhoneDisplay drawn = displayForAttempt(a, display, lighter, autoQuality);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
@@ -634,6 +635,17 @@ final class Gpu {
             }
         }
         return order;
+    }
+
+    private static final String SHARP_TEXTURES = "sharp_textures";
+
+    /** Whether the host filters the textures of surfaces seen at a slant more than apps ask for. */
+    static boolean sharpTextures(Context c) {
+        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(SHARP_TEXTURES, false);
+    }
+
+    static void sharpTextures(Context c, boolean on) {
+        c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putBoolean(SHARP_TEXTURES, on).apply();
     }
 
     static List<String> hostFlags(File home) {
