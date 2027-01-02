@@ -67,14 +67,6 @@ uint64_t allocate(uint64_t len, uint64_t, uint64_t, bool) {
 }
 void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr), len); }
 }  // namespace vm
-namespace proc {
-bool spawned_as_app() { return false; }
-}
-namespace threads {
-bool g_qos_nice = true;
-bool is_worker() { return false; }
-void qos_nice_frames(bool) {}
-}
 namespace iosurface {
 int32_t event_token(uint32_t id, bool exporting, std::span<const uint64_t> in, std::span<uint64_t> out) {
   if (id != 7 || in.size() != 3 || in[2] != 9 || out.size() != (exporting ? 1u : 2u)) return -1;

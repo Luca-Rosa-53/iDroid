@@ -138,11 +138,6 @@ void qos_nice_background(bool bg) {
   });
 }
 
-void qos_nice_frames(bool frames) {
-  update_thread_nice(self_thread(), self_tid(),
-                     [frames](uint32_t st) { return qos_nice::with_frames(st, frames); });
-}
-
 bool qos_nice_apply_policy(uint32_t port, qos_nice::PolicyAction act) {
   return thread_with_port(port, [](ThreadHost* th, void* ctx) {
     const auto a = *static_cast<const qos_nice::PolicyAction*>(ctx);
@@ -159,11 +154,6 @@ long futex(void* addr, int op, int val, const struct timespec* ts = nullptr) {
 
 struct Worker;
 thread_local Worker* t_worker = nullptr;
-}  // namespace
-
-bool is_worker() { return t_worker != nullptr; }
-
-namespace {
 struct Start {
   GuestRegs regs;
   uint32_t port;

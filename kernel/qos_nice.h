@@ -19,7 +19,7 @@ enum : uint32_t {
   kPthreadStartSetSched = 0x02000000u, kPthreadStartQosClass = 0x08000000u,
   kPthreadStartQosMask = 0x00ffffffu, kPthreadStartPolicyShift = 16,
   kPthreadStartPolicyMask = 0xffu, kPthreadStartImportanceMask = 0xffffu,
-  kStateQosMask = 0x7u, kStateRealtimeBit = 0x10u, kStateBackgroundBit = 0x20u, kStateFramesBit = 0x40u,
+  kStateQosMask = 0x7u, kStateRealtimeBit = 0x10u, kStateBackgroundBit = 0x20u,
   kStateImportanceShift = 8, kStateImportanceMask = 0xff00u,
   kPolicyStandard = 1, kPolicyTimeConstraint = 2, kPolicyPrecedence = 3, kPolicyAffinity = 4,
   kPolicyBackground = 5, kPolicyLatencyQos = 7, kPolicyThroughputQos = 8, kPolicyQos = 9,
@@ -115,13 +115,7 @@ constexpr int effective_nice_delta(uint32_t st) {
   if (st & kStateBackgroundBit) return kNiceBackground;
   if (st & kStateRealtimeBit) return kNiceRealtime;
   const uint32_t qos = st & kStateQosMask;
-  const int nice = qos ? nice_for_qos(qos) : nice_for_importance(unpack_importance(st));
-  return (st & kStateFramesBit) && nice > kNiceUserInteractive ? kNiceUserInteractive : nice;
-}
-// Whether the thread draws an app's frames (frame_cadence.h): it is then as nice as the main thread
-// of an app that draws there, whatever class it has, and in the background or real-time as it was.
-constexpr uint32_t with_frames(uint32_t st, bool frames) {
-  return frames ? (st | kStateFramesBit) : (st & ~kStateFramesBit);
+  return qos ? nice_for_qos(qos) : nice_for_importance(unpack_importance(st));
 }
 constexpr uint32_t apply_policy_state(uint32_t st, PolicyAction act) {
   switch (act.op) {

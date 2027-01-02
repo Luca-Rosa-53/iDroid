@@ -221,7 +221,6 @@ HOST_TESTS="
   keventvnodetest
   fseventsidtest
   vmfixedclaimtest
-  framecadencetest
   qosnicetest
   pthreadcanceltest
   stacklayouttest
@@ -475,7 +474,6 @@ if [ -x "$CXX" ]; then
   link_test keventvnodetest tests/host/keventvnodetest.cpp
   link_test keventwaitingtest tests/host/keventwaitingtest.cpp
   link_test fseventsidtest -Wl,--wrap=sendto tests/host/fseventsidtest.cpp "$OBJ/fsevents.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
-  link_test framecadencetest tests/host/framecadencetest.cpp
   link_test qosnicetest    tests/host/qosnicetest.cpp
   link_test pthreadcanceltest tests/host/pthreadcanceltest.cpp
   link_test stacklayouttest tests/host/stacklayouttest.cpp
@@ -987,10 +985,6 @@ if [ "$TARGET" = local ] && [ ! -x build/host/fseventsidtest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -Wl,--wrap=sendto tests/host/fseventsidtest.cpp kernel/fsevents.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp kernel/log.cpp \
     -o build/host/fseventsidtest
-fi
-if [ "$TARGET" = local ] && [ ! -x build/host/framecadencetest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/framecadencetest.cpp -o build/host/framecadencetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/qosnicetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

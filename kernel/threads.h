@@ -77,10 +77,6 @@ void qos_nice_reset_self(uint32_t initial_qos = 0);
 void qos_nice_apply_again();
 void qos_nice_apply(uint32_t qos);
 void qos_nice_background(bool background);
-// The calling thread draws its app's frames, or no longer does (qos_nice.h's with_frames).
-void qos_nice_frames(bool frames);
-// Whether the calling thread is of the workqueue, whose niceness is its request's.
-bool is_worker();
 // Run first on each new host thread (create_host_thread), once qos_nice_init found niceness
 // usable: a helper thread started by a background or boosted guest thread does not keep that
 // thread's niceness. The new thread resets itself, so its creator's is never touched.

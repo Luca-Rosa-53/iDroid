@@ -311,19 +311,6 @@ int main() {
                 qn::kNiceHighPriority,
         "decode_thread_policy/set_policy validate args, clamp user priority, clear QoS, and preserve RT/BG");
 
-  // 11. The thread that draws an app's frames: never behind the main thread's class, and no more.
-  const uint32_t plain = qn::with_frames(qn::pack_state(0, false, false), true);
-  const uint32_t rr = qn::with_frames(qn::pack_state(0, false, false, 32), true);
-  check(qn::effective_nice_delta(plain) == qn::kNiceUserInteractive &&
-            qn::effective_nice_delta(qn::with_frames(plain, false)) == qn::kNiceDefault &&
-            qn::effective_nice_delta(rr) == qn::kNiceHighPriority &&
-            qn::effective_nice_delta(qn::with_frames(rt0, true)) == qn::kNiceRealtime &&
-            qn::effective_nice_delta(qn::apply_policy_state(plain, a_bg1)) == qn::kNiceBackground &&
-            qn::effective_nice_delta(qn::apply_policy_state(plain, lp_fifo15)) == qn::kNiceUserInteractive &&
-            qn::with_frames(qn::apply_policy_state(plain, lp_fifo15), false) ==
-                qn::apply_policy_state(qn::pack_state(0, false, false), lp_fifo15),
-        "a thread that draws frames is as nice as an app's main thread and keeps its own class for after");
-
   printf("qosnicetest: %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;
 }
